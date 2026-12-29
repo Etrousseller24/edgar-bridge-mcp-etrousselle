@@ -3,7 +3,7 @@
 // Copyright (c) 2026 E.Trousselle. MIT License.
 // Independent project. Not affiliated with or endorsed by the U.S. SEC.
 
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 // Settings come from the Worker's variables. Never write them in this file: the repository is public.
@@ -281,6 +281,37 @@ async function readFilingExcerpt(cfg, { url, phrase, length }) {
   return { found: true, url: u, text: `…${before.slice(-Math.round(size * 0.4))} ${after.slice(0, Math.round(size * 0.6))}…` };
 }
 
+// ---------------------------------------------------------------- FINRA short interest: public, no key
+async function getShortInterest(cfg, { ticker }) {
+  const symbol = symbolOf(ticker);
+  const [root, share] = symbol.split('.');
+  const body = JSON.stringify({
+    fields: ['symbolCode', 'issueName', 'settlementDate', 'currentShortPositionQuantity', 'averageDailyVolumeQuantity', 'daysToCoverQuantity', 'changePercent'],
+    limit: 60,
+    dateRangeFilters: [{ fieldName: 'settlementDate', startDate: day(-200), endDate: day(0) }],
+    // Sources write share classes in different ways: BRK.B, BRK/B, BRK B or BRKB.
+    ...(share ? { domainFilters: [{ fieldName: 'symbolCode', values: ['.', '/', ' ', ''].map((x) => root + x + share) }] } : { compareFilters: [{ compareType: 'EQUAL', fieldName: 'symbolCode', fieldValue: symbol }] }),
+  });
+  let rows;
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try {
+      r = await fetch('https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest', { method: 'POST', body, headers: { 'content-type': 'application/json', accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+    } catch {
+      if (attempt < 1) continue;
+      throw new UserError('FINRA did not answer in time. Try again.');
+    }
+    if (r.status === 204) { rows = []; break; }
+    if (r.ok) { rows = await r.json(); break; }
+    await r.body?.cancel();
+    if (attempt < 1 && (r.status === 429 || r.status >= 500)) { await sleep(1200); continue; }
+    throw new UserError(`FINRA answered with error ${r.status}. Try again later.`);
+  }
+  const periods = arr(rows).filter((x) => isDate(x.settlementDate)).sort((a, b) => (a.settlementDate < b.settlementDate ? 1 : -1)).slice(0, 8)
+    .map((x) => ({ settlement_date: x.settlementDate, shares_short: value(x.currentShortPositionQuantity), average_daily_volume: value(x.averageDailyVolumeQuantity), days_to_cover: value(x.daysToCoverQuantity), change_pct: value(x.changePercent) }));
+  return { ticker: symbol, name: periods.length ? str(arr(rows)[0]?.issueName) : null, periods, source: 'FINRA consolidated short interest, reported twice a month' };
+}
+
 // ---------------------------------------------------------------- optional: Finnhub, with the owner's own free key
 async function finnhub(cfg, path, params, ttl) {
   const url = new URL(`https://finnhub.io/api/v1/${path}`);
@@ -364,6 +395,9 @@ const TOOLS = [
   { name: 'read_filing_excerpt', title: 'Read an excerpt', run: readFilingExcerpt, required: ['url'],
     description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document. Without a phrase, returns the beginning, which suits an earnings press release.',
     properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('Optional: 1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 8000. Default 1500') } },
+  { name: 'get_short_interest', title: 'Get short interest', run: getShortInterest, required: ['ticker'],
+    description: 'Returns how many shares of a US stock are sold short, with days to cover and the change from the previous report, for the latest eight reports. Official FINRA data, published twice a month.',
+    properties: { ticker: text('Stock ticker, for example IONQ') } },
 ];
 const EXTRA = [
   { name: 'get_earnings', title: 'Get earnings against estimates', run: getEarnings, required: ['ticker'],
@@ -440,8 +474,8 @@ async function mcp(request, url, cfg) {
 
 // ---------------------------------------------------------------- setup page
 const WORDS = {
-  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, next: (d) => (d ? `Apple reports next on ${d}` : 'Connected'), email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
-  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, next: (d) => (d ? `Apple reporta el ${d}` : 'Conectado'), email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
+  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', short: 'Short interest', shorts: (d, m) => `IonQ on ${d}: ${m} million shares`, equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, next: (d) => (d ? `Apple reports next on ${d}` : 'Connected'), email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
+  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', short: 'Ventas en corto', shorts: (d, m) => `IonQ al ${d}: ${m} millones de acciones`, equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, next: (d) => (d ? `Apple reporta el ${d}` : 'Conectado'), email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
 };
 
 async function setupPage(request, url, cfg, path) {
@@ -458,6 +492,7 @@ async function setupPage(request, url, cfg, path) {
     await test(w.companies, async () => w.number((await findCompany(cfg, { ticker: 'IONQ' })).cik));
     await test(w.figures, async () => { const r = (await getFinancialFacts(cfg, { cik: 1824920, concepts: ['StockholdersEquity'] })).facts.StockholdersEquity.rows.at(-1); return w.equity(r[1], (r[2] / 1e9).toFixed(2)); });
     await test(w.search, async () => w.found((await searchFilingText(cfg, { query: '"disclosure controls" "not effective"', cik: 1824920, forms: ['10-K', '10-Q'] })).total));
+    await test(w.short, async () => { const p = (await getShortInterest(cfg, { ticker: 'IONQ' })).periods[0]; if (!p) throw new UserError(w.down); return w.shorts(p.settlement_date, (p.shares_short / 1e6).toFixed(1)); });
     if (cfg.finnhub) await test('Finnhub', async () => w.next((await getEarnings(cfg, { ticker: 'AAPL' })).next?.date));
   }
   const good = !missing && rows.every((r) => r[1]);

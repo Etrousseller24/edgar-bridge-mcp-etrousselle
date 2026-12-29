@@ -25,6 +25,7 @@ Es un servidor [MCP](https://modelcontextprotocol.io) pequeño y de solo lectura
 | `get_insider_trades` | Compras y ventas de directivos (Forma 4), y si siguieron un plan 10b5-1 |
 | `search_filing_text` | Reportes que contienen una frase exacta |
 | `read_filing_excerpt` | El texto alrededor de esa frase, o el inicio del documento, listo para citar |
+| `get_short_interest` | Acciones vendidas en corto y días para cubrirlas, de FINRA, dos veces al mes |
 
 Todas solo leen. Ninguna puede cambiar nada.
 

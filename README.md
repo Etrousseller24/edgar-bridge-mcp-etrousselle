@@ -25,6 +25,7 @@ A small, read-only [MCP](https://modelcontextprotocol.io) server that runs free 
 | `get_insider_trades` | Purchases and sales by officers and directors (Form 4), and whether a 10b5-1 plan was used |
 | `search_filing_text` | Filings that contain an exact phrase |
 | `read_filing_excerpt` | The text around that phrase, or the beginning of the document, ready to quote |
+| `get_short_interest` | Shares sold short and days to cover, from FINRA, twice a month |
 
 All of them only read. None can change anything.
 
