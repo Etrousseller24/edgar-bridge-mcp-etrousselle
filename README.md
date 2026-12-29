@@ -74,4 +74,4 @@ Pull requests are welcome. Keep it small, read-only and free of dependencies.
 
 Independent project, not affiliated with or endorsed by the U.S. Securities and Exchange Commission. EDGAR and SEC are trademarks of the U.S. Securities and Exchange Commission. Always check important figures in the original filing.
 
-Created by **E.Trousselle**.
+Created by **Emiliano Trousselle** **(E.Trousselle)**.
