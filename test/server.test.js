@@ -28,6 +28,7 @@ const sec = async (request) => {
   calls.push({ at: Date.now(), href: u.href, agent: request.headers.get('user-agent') });
   if (mode === 'refuse') return new Response('no', { status: 403 });
   if (mode === 'refuse once') { mode = ''; return new Response('no', { status: 403 }); }
+  if (typeof mode === 'number' && mode > 0) { mode--; return new Response('{}', { status: 500 }); }
   if (mode === 'garbage') return new Response('<html>', { status: 200 });
   const p = u.pathname;
   if (u.hostname === 'finnhub.io') {
@@ -119,6 +120,11 @@ test('read_filing_excerpt reads a press release from the beginning', async () =>
 });
 test('reads nothing outside SEC archives', async () => {
   for (const url of ['https://evil.com/a', 'http://www.sec.gov/Archives/edgar/data/1/a', 'https://www.sec.gov/Archives/edgar/data/../../x', 'https://www.sec.gov@evil.com/Archives/edgar/data/1']) assert.match((await call('read_filing_excerpt', { url, phrase: 'a' })).error, /must be a document/);
+});
+test('search waits out the short failures of the SEC index', async () => {
+  mode = 3; assert.equal((await call('search_filing_text', { query: '"flaky one"' })).results.length, 1);
+  mode = 4; assert.match((await call('search_filing_text', { query: '"flaky two"' })).error, /error 500/);
+  mode = '';
 });
 test('explains failures and retries once', async () => {
   const ask = () => call('get_financial_facts', { cik: 1824920, concepts: ['StockholdersEquity'] });

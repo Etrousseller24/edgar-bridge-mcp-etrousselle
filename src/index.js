@@ -3,7 +3,7 @@
 // Copyright (c) 2026 E.Trousselle. MIT License.
 // Independent project. Not affiliated with or endorsed by the U.S. SEC.
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 // Settings come from the Worker's variables. Never write them in this file: the repository is public.
@@ -75,7 +75,10 @@ async function takeTurn(cfg) {
   if (wait > 0) await sleep(wait);
 }
 
-async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false } = {}) {
+// Keep good answers, never errors: a stored error would come back on every retry until it expired.
+const keep = (ttl) => ({ cacheEverything: true, cacheTtlByStatus: { '200-299': ttl, 404: ttl, '300-399': -1, '400-403': -1, '405-599': -1 } });
+
+async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false, tries = 2 } = {}) {
   if (!cfg.emailOk) throw new UserError('This server is not ready: its owner still has to set CONTACT_EMAIL.');
   for (let attempt = 0; ; attempt++) {
     await takeTurn(cfg);
@@ -83,7 +86,7 @@ async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false } = {})
     try {
       r = await fetch(url, {
         headers: { 'user-agent': `edgar-bridge-mcp/${VERSION} (${cfg.email})`, accept: as === 'json' ? 'application/json' : '*/*' },
-        cf: { cacheTtl: ttl, cacheEverything: true },
+        ...(attempt ? { cache: 'no-store' } : { cf: keep(ttl) }),
         signal: AbortSignal.timeout(20000),
       });
     } catch {
@@ -93,9 +96,9 @@ async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false } = {})
     if (r.ok) return as === 'json' ? r.json() : r.text();
     if (r.status === 404 && optional) return null;
     if (r.status === 404) throw new UserError('The SEC has no data at that address. Check the CIK or the link.');
-    if (attempt < 1 && (r.status === 403 || r.status === 429 || r.status >= 500)) {
+    if (r.status >= 500 ? attempt < tries - 1 : attempt < 1 && (r.status === 403 || r.status === 429)) {
       await r.body?.cancel();
-      await sleep(1300);
+      await sleep(r.status >= 500 ? 600 * 2 ** attempt : 1300);
       continue;
     }
     if (r.status === 429) throw new UserError('The SEC asked to slow down. Wait about 10 minutes.');
@@ -233,7 +236,7 @@ async function searchFilingText(cfg, { query, cik, forms, since, until }) {
   p.set('dateRange', 'custom');
   p.set('startdt', isDate(since) ? since : day(-365));
   p.set('enddt', isDate(until) ? until : day(0));
-  const data = await sec(cfg, url.toString(), { ttl: 900 });
+  const data = await sec(cfg, url.toString(), { ttl: 900, tries: 4 }); // This index fails now and then, and works again within seconds
   if (!Array.isArray(data?.hits?.hits)) throw new UserError('SEC full-text search did not answer properly. Try again.');
   return {
     total: data.hits.total?.value ?? 0,
@@ -286,7 +289,7 @@ async function finnhub(cfg, path, params, ttl) {
     let r;
     try {
       // The key travels in a header, so it never appears in an address or a log.
-      r = await fetch(url, { headers: { 'x-finnhub-token': cfg.finnhub, accept: 'application/json' }, cf: { cacheTtl: ttl }, signal: AbortSignal.timeout(15000) });
+      r = await fetch(url, { headers: { 'x-finnhub-token': cfg.finnhub, accept: 'application/json' }, ...(attempt ? { cache: 'no-store' } : { cf: keep(ttl) }), signal: AbortSignal.timeout(15000) });
     } catch {
       if (attempt < 1) continue;
       throw new UserError('Finnhub did not answer in time. Try again.');
