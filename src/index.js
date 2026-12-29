@@ -183,7 +183,7 @@ async function listFilings(cfg, { cik, forms, limit, since }) {
   };
 }
 
-const plain = (s) => str(s).replace(/<[^>]+>/g, ' ').replace(/&(?:nbsp|#160|#xa0);/gi, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&(?:quot|#34|#822[01]);/g, '"').replace(/&(?:apos|#39|#821[67]);/g, "'").replace(/&#(\d{1,6});/g, (_, n) => String.fromCodePoint(Math.min(+n, 0x10ffff))).replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+const plain = (s) => str(s).replace(/<[^>]+>/g, ' ').replace(/&(?:nbsp|#160|#xa0);/gi, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&(?:quot|#34|#822[01]);/g, '"').replace(/&(?:apos|#39|#821[67]);/g, "'").replace(/&#x([0-9a-f]{1,6});/gi, (_, n) => `&#${parseInt(n, 16)};`).replace(/&#(?:822[01]);/g, '"').replace(/&#(?:821[67]);/g, "'").replace(/&#(\d{1,7});/g, (_, n) => String.fromCodePoint(Math.min(+n, 0x10ffff))).replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 const field = (xml, tag) => { const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`)); return m ? plain(m[1]) : ''; };
 const number = (s) => { const x = s.replace(/[,$]/g, ''); return x === '' || !Number.isFinite(+x) ? null : +x; };
 const yes = (s) => s === '1' || s.toLowerCase() === 'true';
@@ -248,26 +248,33 @@ async function searchFilingText(cfg, { query, cik, forms, since, until }) {
 async function readFilingExcerpt(cfg, { url, phrase, length }) {
   const u = str(url);
   if (!/^https:\/\/www\.sec\.gov\/Archives\/edgar\/data\/[\w./-]+$/.test(u) || u.includes('..')) throw new UserError('url must be a document under https://www.sec.gov/Archives/edgar/data/.');
+  const size = clamp(length, 300, 8000, 1500);
   const words = str(phrase).trim().split(/\s+/).filter(Boolean);
-  if (!words.length || words.length > 15) throw new UserError('phrase must have 1 to 15 words.');
-  const size = clamp(length, 300, 4000, 1500);
+  if (words.length > 15) throw new UserError('phrase must have 1 to 15 words.');
+  const doc = await sec(cfg, u, { ttl: 2592000, as: 'text' });
+  if (!words.length) {
+    // Without a phrase, read from the beginning. Skip the header, which holds no visible text.
+    const start = Math.max(0, doc.slice(0, 400000).search(/<body|<text>/i));
+    const all = plain(doc.slice(start, start + size * 12).replace(/<[^>]*$/, '')).trim();
+    return { found: true, url: u, text: all.length > size ? `${all.slice(0, size)}…` : all };
+  }
   // Filings split words with tags and hard spaces, so allow those between words.
   const pattern = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(?:\\s|&nbsp;|&#160;|&#xa0;|<[^>]{0,400}>)+'), 'i');
-  const doc = await sec(cfg, u, { ttl: 2592000, as: 'text' });
   // Annual reports weigh several megabytes. Find the longest word first, then compare the phrase only around it.
   const w = [...words].sort((a, b) => b.length - a.length)[0];
   let at = -1;
   for (const form of new Set([w, w.toLowerCase(), w[0].toUpperCase() + w.slice(1).toLowerCase(), w.toUpperCase()])) {
-    for (let i = doc.indexOf(form), n = 0; i >= 0 && n < 3000; i = doc.indexOf(form, i + form.length), n++) {
+    // Keep the earliest match among the ways to write the word.
+    const upTo = at < 0 ? doc : doc.slice(0, at);
+    for (let i = upTo.indexOf(form), n = 0; i >= 0 && n < 3000; i = upTo.indexOf(form, i + form.length), n++) {
       const a = Math.max(0, i - 1200);
       const m = doc.slice(a, i + 1200).search(pattern);
-      if (m >= 0) { at = a + m; break; }
+      if (m >= 0) { at = at < 0 ? a + m : Math.min(at, a + m); break; }
     }
-    if (at >= 0) break;
   }
   if (at < 0) return { found: false, url: u };
-  const before = plain(doc.slice(Math.max(0, at - 12000), at).replace(/^[^<]*>/, ''));
-  const after = plain(doc.slice(at, at + 24000).replace(/<[^>]*$/, ''));
+  const before = plain(doc.slice(Math.max(0, at - size * 4), at).replace(/^[^<]*>/, ''));
+  const after = plain(doc.slice(at, at + size * 8).replace(/<[^>]*$/, ''));
   return { found: true, url: u, text: `…${before.slice(-Math.round(size * 0.4))} ${after.slice(0, Math.round(size * 0.6))}…` };
 }
 
@@ -351,9 +358,9 @@ const TOOLS = [
   { name: 'search_filing_text', title: 'Search inside filings', run: searchFilingText, required: ['query'],
     description: 'Finds SEC filings that contain exact phrases, through EDGAR full-text search (https://efts.sec.gov/LATEST/search-index). Returns up to 25 documents with links. Covers the last year unless dates are given.',
     properties: { query: text('Words or quoted phrases in English, for example "disclosure controls" "not effective"'), cik: { ...CIK, description: 'Optional: search only this company' }, forms: list('Optional form types, for example 10-K, 10-Q'), since: text('Earliest filing date, YYYY-MM-DD'), until: text('Latest filing date, YYYY-MM-DD') } },
-  { name: 'read_filing_excerpt', title: 'Read an excerpt', run: readFilingExcerpt, required: ['url', 'phrase'],
-    description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document.',
-    properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 4000. Default 1500') } },
+  { name: 'read_filing_excerpt', title: 'Read an excerpt', run: readFilingExcerpt, required: ['url'],
+    description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document. Without a phrase, returns the beginning, which suits an earnings press release.',
+    properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('Optional: 1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 8000. Default 1500') } },
 ];
 const EXTRA = [
   { name: 'get_earnings', title: 'Get earnings against estimates', run: getEarnings, required: ['ticker'],

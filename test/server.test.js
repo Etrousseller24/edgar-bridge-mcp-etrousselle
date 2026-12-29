@@ -48,11 +48,13 @@ const sec = async (request) => {
   if (p.endsWith('form4.xml')) return new Response(form4('S', 1000, 30.5, 1));
   if (p.endsWith('f2.xml')) return new Response(form4('P', 10, 20, 0));
   if (p.endsWith('f3.xml')) return new Response(form4('S', 5, 20, 0));
+  if (p.endsWith('/press.htm')) return new Response(press);
   if (p.endsWith('.htm')) return new Response(report);
   return new Response('?', { status: 500 });
 };
 const start = async (bindings) => { const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-06-01', bindings, durableObjects: { PACE: { className: 'Pace', useSQLite: true } }, outboundService: sec })); const base = await mf.ready; return { mf, at: (p) => new URL(p, base) }; };
 
+const press = `<html><head><title>x</title><style>p{color:red}</style></head><body><p>Company Reports Third Quarter Results</p><p>Raises Revenue Guidance to $505 Million&#x2019;s range &#x25cf; Record</p><p>${'More text. '.repeat(900)}</p><p>Our guidance is new.</p></body></html>`;
 let priv; let open; let empty; let plus; let wrong; let client;
 before(async () => {
   [priv, open, empty, plus, wrong] = await Promise.all([start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, PUBLIC_MODE: 'no' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: '', PUBLIC_MODE: 'yes', FINNHUB_KEY: 'fh_key' }), start({ PUBLIC_MODE: 'no' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, FINNHUB_KEY: 'fh_key' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, FINNHUB_KEY: 'bad' })]);
@@ -107,6 +109,13 @@ test('read_filing_excerpt quotes a multi-megabyte report', async () => {
   assert.match(r.text, /disclosure controls and procedures were not effective as of September 30, 2026/);
   assert.ok(r.text.length <= 805 && !/[<>]/.test(r.text));
   assert.equal((await call('read_filing_excerpt', { url, phrase: 'going concern' })).found, false);
+});
+test('read_filing_excerpt reads a press release from the beginning', async () => {
+  const url = 'https://www.sec.gov/Archives/edgar/data/1824920/1/press.htm';
+  const r = await call('read_filing_excerpt', { url, length: 8000 });
+  assert.ok(r.text.startsWith("Company Reports Third Quarter Results Raises Revenue Guidance to $505 Million's range \u25cf Record"));
+  assert.equal(r.text.length, 8001);
+  assert.match((await call('read_filing_excerpt', { url, phrase: 'guidance', length: 300 })).text, /Raises Revenue Guidance to/);
 });
 test('reads nothing outside SEC archives', async () => {
   for (const url of ['https://evil.com/a', 'http://www.sec.gov/Archives/edgar/data/1/a', 'https://www.sec.gov/Archives/edgar/data/../../x', 'https://www.sec.gov@evil.com/Archives/edgar/data/1']) assert.match((await call('read_filing_excerpt', { url, phrase: 'a' })).error, /must be a document/);

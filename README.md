@@ -24,7 +24,7 @@ A small, read-only [MCP](https://modelcontextprotocol.io) server that runs free 
 | `list_filings` | 10-K, 10-Q, 8-K and other filings, with links and 8-K event codes |
 | `get_insider_trades` | Purchases and sales by officers and directors (Form 4), and whether a 10b5-1 plan was used |
 | `search_filing_text` | Filings that contain an exact phrase |
-| `read_filing_excerpt` | The text around that phrase, ready to quote |
+| `read_filing_excerpt` | The text around that phrase, or the beginning of the document, ready to quote |
 
 All of them only read. None can change anything.
 
