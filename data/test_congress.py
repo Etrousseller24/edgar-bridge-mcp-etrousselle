@@ -1,7 +1,7 @@
 # Author: E.Trousselle
 import datetime as dt
 
-from congress import parse, settle
+from congress import company, parse, settle, tidy
 
 TEXT = '''Name: Hon. X Y
 SP Alphabet Inc. - Class A Common P 01/14/2025 01/14/2025 $250,001 -
@@ -21,4 +21,6 @@ assert got == [('GOOGL', 'ST', 'SP', 'P', '2025-01-14', 250001, 'Purchased 50 ca
 base = {'last': 'Y', 'seat': 'CA11', 'ticker': 'AAPL', 'asset': '', 'kind': 'P', 'owner': 'ME', 'low': 1001, 'traded': '2025-01-10'}
 rows = [{**base, 'filed': '2025-02-01', 'doc': 'a', 'status': 'New'}, {**base, 'filed': '2025-02-01', 'doc': 'a', 'status': 'New'}, {**base, 'filed': '2025-03-01', 'doc': 'b', 'status': 'Amended'}, {**base, 'traded': '2026-01-10', 'filed': '2025-02-01', 'doc': 'a', 'status': 'New'}]
 assert len(settle(rows, dt.date(2025, 6, 1))) == 2
+assert tidy('Lucia Kay Ms McBath') == 'Lucia Kay McBath' and tidy('Richard Dean Dr McCormick') == 'Richard Dean McCormick' and tidy('Drew Ferguson') == 'Drew Ferguson'
+assert company('Alphabet Inc. - Class A Common Stock (GOOGL) [ST]') == 'Alphabet Inc.' and company('Visa Inc. (V) [ST]') == 'Visa Inc.'
 print('data: all good')

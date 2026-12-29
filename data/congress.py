@@ -163,7 +163,18 @@ def settle(trades, today):
     return kept
 
 
+def tidy(name):
+    """The index mixes courtesy titles with the first name: 'Lucia Kay Ms McBath'."""
+    return ' '.join(re.sub(r'\b(Mr|Mrs|Ms|Dr|Hon)\b\.?', ' ', name).split())
+
+
+def company(asset):
+    return re.sub(r'\s*[-–]?\s*(Class [A-Z]\s+)?(Common|Ordinary|Capital)\s+(Stock|Shares?)\b.*$', '', re.sub(r'\s*\(.*$', '', asset), flags=re.I)[:60]
+
+
 def finish(trades, docs, today):
+    for t in trades:
+        t['name'] = tidy(t['name'])
     seats = parties()
     line = lambda t: '|'.join([t['ticker'], t['traded'], t['filed'], t['kind'], t['class'], str(t['low']), str(BANDS[t['low']] or ''), t['owner'], t['name'], t['seat'], (seats.get(t['seat'], ('', ''))[1] if seats.get(t['seat'], ('',))[0] in t['name'].lower() else ''), t['doc'], t['note']])
     stocks = [t for t in trades if t['ticker'] and t['class'] in ('ST', 'OP')]
@@ -193,7 +204,7 @@ def finish(trades, docs, today):
         latest = {}
         for t in sorted(buys + sells, key=lambda t: t['filed']):
             latest[(t['name'], t['kind'][0])] = {'member': t['name'], 'party': line(t).split('|')[10], 'seat': t['seat'], 'type': 'purchase' if t['kind'] == 'P' else 'sale', 'low': t['low'], 'high': BANDS[t['low']], 'traded': t['traded'], 'filed': t['filed'], 'report': t['doc']}
-        top.append({'ticker': ticker, 'asset': re.sub(r'\s*\(.*$', '', g[0]['asset'])[:60], 'buyers': who(buys), 'sellers': who(sells), 'buy_low': sum(t['low'] for t in buys), 'sell_low': sum(t['low'] for t in sells), 'last_filed': max(t['filed'] for t in g), 'latest': sorted(latest.values(), key=lambda x: (x['type'] != 'purchase', -x['low']))[:8]})
+        top.append({'ticker': ticker, 'asset': company(g[0]['asset']), 'buyers': who(buys), 'sellers': who(sells), 'buy_low': sum(t['low'] for t in buys), 'sell_low': sum(t['low'] for t in sells), 'last_filed': max(t['filed'] for t in g), 'latest': sorted(latest.values(), key=lambda x: (x['type'] != 'purchase', -x['low']))[:8]})
     top = sorted([t for t in top if t['buyers'] >= 2 or t['buy_low'] >= 100000], key=lambda t: (-t['buyers'], -t['buy_low']))[:60]
     save('congress-members.json', {'updated': today.isoformat(), 'names': sorted({t['name'] for t in stocks}), 'members': sorted(members, key=lambda m: -m['buys'] - m['sells']), 'window_days': 60, 'most_bought': top, 'reports': dict(states), 'source': 'Clerk of the U.S. House of Representatives'})
     save('congress-docs.json', {'reader': READER, 'docs': docs})
