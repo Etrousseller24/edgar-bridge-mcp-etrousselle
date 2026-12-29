@@ -26,7 +26,9 @@ A small, read-only [MCP](https://modelcontextprotocol.io) server that runs free 
 | `search_filing_text` | Filings that contain an exact phrase |
 | `read_filing_excerpt` | The text around that phrase, ready to quote |
 
-All six only read. None can change anything.
+All of them only read. None can change anything.
+
+**Optional extra.** Add a free [Finnhub](https://finnhub.io/register) key as a secret named `FINNHUB_KEY` and three more tools appear: `get_earnings` (results against estimates and the next report date), `get_company_news` and `get_analyst_ratings`. They stay off on public servers, because Finnhub's free plan is for personal use.
 
 ## Set it up
 

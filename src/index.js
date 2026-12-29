@@ -3,18 +3,20 @@
 // Copyright (c) 2026 E.Trousselle. MIT License.
 // Independent project. Not affiliated with or endorsed by the U.S. SEC.
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 // Settings come from the Worker's variables. Never write them in this file: the repository is public.
 //   CONTACT_EMAIL  required  The SEC asks automated tools to say who they are.
 //   ACCESS_KEY     private   16 to 80 letters, numbers, - or _. Your address becomes /<ACCESS_KEY>/mcp
 //   PUBLIC_MODE    optional  "yes" opens /mcp to everyone and ignores ACCESS_KEY.
+//   FINNHUB_KEY    optional  A free Finnhub key adds three tools: earnings against estimates, company news and analyst ratings.
+//                            Ignored in public mode, because Finnhub's free plan is for personal use.
 const settings = (env) => {
   const email = str(env.CONTACT_EMAIL).trim();
   const key = str(env.ACCESS_KEY).trim();
   const open = /^(yes|true|1|si|sí)$/i.test(str(env.PUBLIC_MODE).trim());
-  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE };
+  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE, finnhub: open ? '' : str(env.FINNHUB_KEY).trim() };
 };
 
 // ---------------------------------------------------------------- helpers
@@ -269,6 +271,64 @@ async function readFilingExcerpt(cfg, { url, phrase, length }) {
   return { found: true, url: u, text: `…${before.slice(-Math.round(size * 0.4))} ${after.slice(0, Math.round(size * 0.6))}…` };
 }
 
+// ---------------------------------------------------------------- optional: Finnhub, with the owner's own free key
+async function finnhub(cfg, path, params, ttl) {
+  const url = new URL(`https://finnhub.io/api/v1/${path}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try {
+      // The key travels in a header, so it never appears in an address or a log.
+      r = await fetch(url, { headers: { 'x-finnhub-token': cfg.finnhub, accept: 'application/json' }, cf: { cacheTtl: ttl }, signal: AbortSignal.timeout(15000) });
+    } catch {
+      if (attempt < 1) continue;
+      throw new UserError('Finnhub did not answer in time. Try again.');
+    }
+    if (r.ok) return r.json();
+    await r.body?.cancel();
+    if (attempt < 1 && r.status >= 500) { await sleep(1000); continue; }
+    if (r.status === 401) throw new UserError('Finnhub rejected the key. The owner should check FINNHUB_KEY.');
+    if (r.status === 403) throw new UserError('That Finnhub data is not part of the free plan.');
+    if (r.status === 429) throw new UserError('Finnhub allows 60 requests a minute. Wait a minute and try again.');
+    throw new UserError(`Finnhub answered with error ${r.status}. Try again later.`);
+  }
+}
+const symbolOf = (x) => { const t = str(x).trim().toUpperCase().replace('-', '.'); if (!/^[A-Z0-9.]{1,10}$/.test(t)) throw new UserError('ticker must look like IONQ or BRK.B.'); return t; };
+const value = (x) => (x === null || x === undefined || x === '' || !Number.isFinite(+x) ? null : +x);
+
+async function getEarnings(cfg, { ticker }) {
+  const symbol = symbolOf(ticker);
+  const [past, calendar] = await Promise.all([
+    finnhub(cfg, 'stock/earnings', { symbol }, 21600),
+    finnhub(cfg, 'calendar/earnings', { symbol, from: day(0), to: day(120) }, 21600).catch((e) => { if (e instanceof UserError) return null; throw e; }),
+  ]);
+  const next = arr(calendar?.earningsCalendar).filter((x) => isDate(x.date) && x.date >= day(0)).sort((a, b) => (a.date < b.date ? -1 : 1))[0];
+  const when = { bmo: 'before market open', amc: 'after market close', dmh: 'during market hours' };
+  return {
+    ticker: symbol,
+    history: arr(past).filter((x) => isDate(x.period)).map((x) => ({ quarter_end: x.period, eps_actual: value(x.actual), eps_estimate: value(x.estimate), surprise_pct: value(x.surprisePercent) })).sort((a, b) => (a.quarter_end < b.quarter_end ? 1 : -1)),
+    next: next ? { date: next.date, time: when[next.hour] || null, eps_estimate: value(next.epsEstimate), revenue_estimate: value(next.revenueEstimate) } : null,
+    source: 'Finnhub. Earnings per share are usually adjusted (non-GAAP).',
+  };
+}
+
+async function getCompanyNews(cfg, { ticker, days, limit }) {
+  const symbol = symbolOf(ticker);
+  const news = await finnhub(cfg, 'company-news', { symbol, from: day(-clamp(days, 1, 30, 3)), to: day(0) }, 300);
+  const seen = new Set();
+  return {
+    ticker: symbol,
+    news: arr(news).filter((n) => n.headline && /^https:\/\//.test(str(n.url)) && !seen.has(n.headline) && seen.add(n.headline)).sort((a, b) => b.datetime - a.datetime).slice(0, clamp(limit, 1, 40, 15))
+      .map((n) => ({ time: new Date(n.datetime * 1000).toISOString().slice(0, 19) + 'Z', source: str(n.source), headline: plain(n.headline).slice(0, 250), summary: plain(n.summary).slice(0, 300), url: n.url })),
+  };
+}
+
+async function getAnalystRatings(cfg, { ticker }) {
+  const symbol = symbolOf(ticker);
+  const rows = await finnhub(cfg, 'stock/recommendation', { symbol }, 43200);
+  return { ticker: symbol, months: arr(rows).filter((x) => isDate(x.period)).sort((a, b) => (a.period < b.period ? 1 : -1)).slice(0, 6).map((x) => ({ month: x.period.slice(0, 7), strong_buy: value(x.strongBuy), buy: value(x.buy), hold: value(x.hold), sell: value(x.sell), strong_sell: value(x.strongSell) })) };
+}
+
 // ---------------------------------------------------------------- tool list
 const text = (description) => ({ type: 'string', description });
 const int = (description) => ({ type: 'integer', description });
@@ -295,7 +355,19 @@ const TOOLS = [
     description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document.',
     properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 4000. Default 1500') } },
 ];
-const LISTED = TOOLS.map(({ name, title, description, properties, required }) => ({
+const EXTRA = [
+  { name: 'get_earnings', title: 'Get earnings against estimates', run: getEarnings, required: ['ticker'],
+    description: 'Returns the last four quarters of earnings per share against the analyst estimate, and the next report date with its estimate, from Finnhub.',
+    properties: { ticker: text('Stock ticker, for example IONQ') } },
+  { name: 'get_company_news', title: 'Get company news', run: getCompanyNews, required: ['ticker'],
+    description: 'Returns recent news headlines about a company with time, source and link, newest first, from Finnhub.',
+    properties: { ticker: text('Stock ticker, for example IONQ'), days: int('How many days back, 1 to 30. Default 3'), limit: int('How many headlines, 1 to 40. Default 15') } },
+  { name: 'get_analyst_ratings', title: 'Get analyst ratings', run: getAnalystRatings, required: ['ticker'],
+    description: 'Returns how many analysts rated a stock buy, hold or sell in each of the last six months, from Finnhub.',
+    properties: { ticker: text('Stock ticker, for example IONQ') } },
+];
+const toolsFor = (cfg) => (cfg.finnhub ? [...TOOLS, ...EXTRA] : TOOLS);
+const listed = (cfg) => toolsFor(cfg).map(({ name, title, description, properties, required }) => ({
   name, title, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
   annotations: { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 }));
@@ -316,15 +388,15 @@ async function answer(cfg, m) {
         instructions: 'Read-only access to public SEC EDGAR data. Most tools take a CIK, which find_company returns from a ticker.',
       });
     case 'ping': return ok({});
-    case 'tools/list': return ok({ tools: LISTED });
+    case 'tools/list': return ok({ tools: listed(cfg) });
     case 'tools/call': {
-      const tool = TOOLS.find((t) => t.name === p.name);
+      const tool = toolsFor(cfg).find((t) => t.name === p.name);
       if (!tool) return fail(-32602, `Unknown tool: ${str(p.name).slice(0, 60)}`);
       try {
         return ok({ content: [{ type: 'text', text: JSON.stringify(await tool.run(cfg, p.arguments || {})) }] });
       } catch (e) {
         if (!(e instanceof UserError)) console.error(tool.name, e?.message);
-        return ok({ isError: true, content: [{ type: 'text', text: e instanceof UserError ? e.message : 'The SEC sent an answer this server could not read. Try again, or try another company.' }] });
+        return ok({ isError: true, content: [{ type: 'text', text: e instanceof UserError ? e.message : 'The source sent an answer this server could not read. Try again, or try another company.' }] });
       }
     }
     default: return fail(-32601, 'Method not found');
@@ -358,8 +430,8 @@ async function mcp(request, url, cfg) {
 
 // ---------------------------------------------------------------- setup page
 const WORDS = {
-  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
-  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
+  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, next: (d) => (d ? `Apple reports next on ${d}` : 'Connected'), email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
+  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, next: (d) => (d ? `Apple reporta el ${d}` : 'Conectado'), email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
 };
 
 async function setupPage(request, url, cfg, path) {
@@ -376,6 +448,7 @@ async function setupPage(request, url, cfg, path) {
     await test(w.companies, async () => w.number((await findCompany(cfg, { ticker: 'IONQ' })).cik));
     await test(w.figures, async () => { const r = (await getFinancialFacts(cfg, { cik: 1824920, concepts: ['StockholdersEquity'] })).facts.StockholdersEquity.rows.at(-1); return w.equity(r[1], (r[2] / 1e9).toFixed(2)); });
     await test(w.search, async () => w.found((await searchFilingText(cfg, { query: '"disclosure controls" "not effective"', cik: 1824920, forms: ['10-K', '10-Q'] })).total));
+    if (cfg.finnhub) await test('Finnhub', async () => w.next((await getEarnings(cfg, { ticker: 'AAPL' })).next?.date));
   }
   const good = !missing && rows.every((r) => r[1]);
   const page = `<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>EDGAR Bridge</title><style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui,sans-serif;max-width:640px;margin:8vh auto;padding:0 20px}h1{font-size:30px;line-height:1.15}li{margin:10px 0}code{display:block;overflow-wrap:anywhere;padding:14px;border:1px solid;border-radius:10px;font-size:15px;margin:10px 0}button{font:inherit;min-height:44px;padding:6px 18px;border-radius:99px;border:2px solid;background:none;color:inherit;cursor:pointer}</style><h1>${good ? w.good : w.bad}</h1><ul>${rows.map(([n, ok, d]) => `<li>${ok ? '✅' : '❌'} <b>${esc(n)}:</b> ${esc(d)}</li>`).join('')}</ul>${missing ? `<p>${w.where}</p>` : `<p>${w.paste}</p><code id="a">${esc(`${url.origin}${path}/mcp`)}</code><button onclick="navigator.clipboard.writeText(document.getElementById('a').textContent).then(()=>this.textContent='${w.copied}')">${w.copy}</button><p>${cfg.open ? w.open : w.secret}</p>`}</html>`;

@@ -26,7 +26,9 @@ Es un servidor [MCP](https://modelcontextprotocol.io) pequeño y de solo lectura
 | `search_filing_text` | Reportes que contienen una frase exacta |
 | `read_filing_excerpt` | El texto alrededor de esa frase, listo para citar |
 
-Las seis solo leen. Ninguna puede cambiar nada.
+Todas solo leen. Ninguna puede cambiar nada.
+
+**Extra opcional.** Agrega una clave gratuita de [Finnhub](https://finnhub.io/register) como secreto con el nombre `FINNHUB_KEY` y aparecen tres más: `get_earnings` (resultados contra estimados y próximo reporte), `get_company_news` (noticias) y `get_analyst_ratings` (opinión de analistas). En servidores públicos quedan apagadas, porque el plan gratis de Finnhub es para uso personal.
 
 ## Instalación
 

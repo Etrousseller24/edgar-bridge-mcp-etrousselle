@@ -30,6 +30,15 @@ const sec = async (request) => {
   if (mode === 'refuse once') { mode = ''; return new Response('no', { status: 403 }); }
   if (mode === 'garbage') return new Response('<html>', { status: 200 });
   const p = u.pathname;
+  if (u.hostname === 'finnhub.io') {
+    const key = request.headers.get('x-finnhub-token');
+    if (key !== 'fh_key') return new Response('{}', { status: 401 });
+    assert.ok(!u.href.includes('fh_key'));
+    if (p.endsWith('/stock/earnings')) return Response.json([{ actual: 1.4, estimate: 1.3, period: '2026-06-30', surprisePercent: 7.69 }, { actual: null, estimate: 1.5, period: '2026-09-30', surprisePercent: null }]);
+    if (p.endsWith('/calendar/earnings')) return Response.json({ earningsCalendar: [{ date: ago(-30), hour: 'amc', epsEstimate: 1.6, revenueEstimate: 5e9 }] });
+    if (p.endsWith('/company-news')) return Response.json([{ datetime: 1798560000, headline: 'Old &amp; new', source: 'Reuters', summary: '<b>x</b>', url: 'https://example.com/a' }, { datetime: 1798570000, headline: 'Later', source: 'CNBC', summary: '', url: 'https://example.com/b' }, { datetime: 1, headline: 'Bad', url: 'javascript:1' }]);
+    return Response.json([{ period: '2026-11-01', strongBuy: 1, buy: 2, hold: 3, sell: 0, strongSell: 0 }, { period: '2026-12-01', strongBuy: 2, buy: 2, hold: 3, sell: 0, strongSell: 0 }]);
+  }
   if (p.endsWith('company_tickers.json')) return new Response(tickers);
   if (p.endsWith('/StockholdersEquity.json')) return Response.json(equity);
   if (p.includes('PaymentsToAcquire')) return Response.json(capex);
@@ -44,13 +53,13 @@ const sec = async (request) => {
 };
 const start = async (bindings) => { const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-06-01', bindings, durableObjects: { PACE: { className: 'Pace', useSQLite: true } }, outboundService: sec })); const base = await mf.ready; return { mf, at: (p) => new URL(p, base) }; };
 
-let priv; let open; let empty; let client;
+let priv; let open; let empty; let plus; let wrong; let client;
 before(async () => {
-  [priv, open, empty] = await Promise.all([start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, PUBLIC_MODE: 'no' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: '', PUBLIC_MODE: 'yes' }), start({ PUBLIC_MODE: 'no' })]);
+  [priv, open, empty, plus, wrong] = await Promise.all([start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, PUBLIC_MODE: 'no' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: '', PUBLIC_MODE: 'yes', FINNHUB_KEY: 'fh_key' }), start({ PUBLIC_MODE: 'no' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, FINNHUB_KEY: 'fh_key' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, FINNHUB_KEY: 'bad' })]);
   client = new Client({ name: 'test', version: '1' });
   await client.connect(new StreamableHTTPClientTransport(priv.at(`/${KEY}/mcp`)));
 });
-after(async () => { await client.close(); await Promise.all([priv, open, empty].map((s) => s.mf.dispose())); });
+after(async () => { await client.close(); await Promise.all([priv, open, empty, plus, wrong].map((s) => s.mf.dispose())); });
 const call = async (name, args) => { const r = await client.callTool({ name, arguments: args }); return r.isError ? { error: r.content[0].text } : JSON.parse(r.content[0].text); };
 const post = (server, path, body, headers = {}) => fetch(server.at(path), { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
 const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
@@ -148,4 +157,21 @@ test('protocol edges', async () => {
   assert.equal((await post(priv, at, ping, { origin: 'https://claude.ai' })).status, 200);
   assert.equal((await (await post(priv, at, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'constructor' } })).json()).error.code, -32602);
   for (const [ask, get] of [['2025-06-18', '2025-06-18'], ['2099-01-01', '2025-11-25']]) assert.equal((await (await post(priv, at, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: ask } })).json()).result.protocolVersion, get);
+});
+test('Finnhub tools appear only with a key, and never on a public server', async () => {
+  const rpc = async (server, path, method, params) => (await (await post(server, path, { jsonrpc: '2.0', id: 1, method, params })).json());
+  const names = async (server, path) => (await rpc(server, path, 'tools/list')).result.tools.map((x) => x.name);
+  const at = `/${KEY}/mcp`;
+  assert.equal((await names(priv, at)).length, 6);
+  assert.equal((await names(open, '/mcp')).length, 6);
+  assert.equal((await names(plus, at)).length, 9);
+  assert.equal((await rpc(open, '/mcp', 'tools/call', { name: 'get_earnings', arguments: { ticker: 'IONQ' } })).error.code, -32602);
+  const use = async (server, name, args) => { const r = (await rpc(server, at, 'tools/call', { name, arguments: args })).result; return r.isError ? { error: r.content[0].text } : JSON.parse(r.content[0].text); };
+  const e = await use(plus, 'get_earnings', { ticker: 'brk-b' });
+  assert.deepEqual([e.ticker, e.history[0].quarter_end, e.history[0].eps_actual, e.history[1].eps_actual, e.next.time], ['BRK.B', '2026-09-30', null, 1.4, 'after market close']);
+  const n = await use(plus, 'get_company_news', { ticker: 'IONQ' });
+  assert.deepEqual(n.news.map((x) => x.headline), ['Later', 'Old & new']);
+  assert.equal((await use(plus, 'get_analyst_ratings', { ticker: 'IONQ' })).months[0].month, '2026-12');
+  assert.match((await use(wrong, 'get_earnings', { ticker: 'IONQ' })).error, /FINNHUB_KEY/);
+  assert.match((await use(plus, 'get_earnings', { ticker: 'a b' })).error, /must look like/);
 });
