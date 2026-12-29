@@ -169,6 +169,7 @@ def finish(trades, docs, today):
     stocks = [t for t in trades if t['ticker'] and t['class'] in ('ST', 'OP')]
     head = 'ticker|traded|filed|kind|class|low|high|owner|member|seat|party|report|note'
     save('congress.tsv', head + '\n' + '\n'.join(line(t) for t in sorted(stocks, key=lambda t: (t['ticker'], [-ord(c) for c in t['filed']]))) + '\n')
+    save('congress-by-member.tsv', 'member|' + head + '\n' + '\n'.join(t['name'] + '|' + line(t) for t in sorted(stocks, key=lambda t: (t['name'], [-ord(c) for c in t['filed']]))) + '\n')
     since = (today - dt.timedelta(days=60)).isoformat()
     recent = sorted((t for t in stocks if t['filed'] >= since), key=lambda t: (t['filed'], t['traded']), reverse=True)
     save('congress-recent.tsv', head + '\n' + '\n'.join(line(t) for t in recent[:4000]) + '\n')
@@ -180,7 +181,7 @@ def finish(trades, docs, today):
     days = lambda t: (dt.date.fromisoformat(t['filed']) - dt.date.fromisoformat(t['traded'])).days
     members = [{'member': n, 'seat': s, 'party': line(g[0]).split('|')[10], 'buys': sum(t['kind'] == 'P' for t in g), 'sells': sum(t['kind'][0] == 'S' for t in g), 'tickers': len({t['ticker'] for t in g}), 'low_total': sum(t['low'] for t in g if t['kind'] == 'P'), 'median_delay_days': median(map(days, g)), 'late_share': round(sum(days(t) > 45 for t in g) / len(g), 3), 'last_filed': max(t['filed'] for t in g)} for (n, s), g in groups.items()]
     states = Counter(d[1] for d in docs.values())
-    save('congress-members.json', {'updated': today.isoformat(), 'members': sorted(members, key=lambda m: -m['buys'] - m['sells']), 'reports': dict(states), 'source': 'Clerk of the U.S. House of Representatives'})
+    save('congress-members.json', {'updated': today.isoformat(), 'names': sorted({t['name'] for t in stocks}), 'members': sorted(members, key=lambda m: -m['buys'] - m['sells']), 'reports': dict(states), 'source': 'Clerk of the U.S. House of Representatives'})
     save('congress-docs.json', {'reader': READER, 'docs': docs})
     save('congress-all.json', trades)
     print('stock trades:', len(stocks), 'recent:', len(recent), 'members:', len(members), 'reports:', dict(states))

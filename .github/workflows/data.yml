@@ -1,31 +1,3 @@
-# Reads official public reports once a day and leaves the results in the "data" release. Author: E.Trousselle
 name: data
-on:
-  schedule: [{ cron: '23 9 * * *' }]
-  workflow_dispatch:
-  push:
-    branches: [data-job]
-    paths: ['data/**', '.github/workflows/data.yml']
-permissions:
-  contents: write
-concurrency: { group: data }
-jobs:
-  data:
-    runs-on: ubuntu-latest
-    timeout-minutes: 170
-    env: { GH_TOKEN: '${{ github.token }}', OUT: '${{ github.workspace }}/out', DEBUG: "${{ github.ref_name != 'main' && '1' || '' }}", CONGRESS_MINUTES: "${{ github.ref_name != 'main' && '4' || '45' }}", INSIDER_MINUTES: "${{ github.ref_name != 'main' && '5' || '60' }}" }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - run: pip install -q pdfplumber==0.11.4
-      - name: Bring what earlier runs left
-        run: mkdir -p out && (gh release download data --dir out --clobber || echo 'First run')
-      - run: python data/congress.py
-      - run: python data/insiders.py
-        if: always()
-      - name: Leave the results
-        if: always()
-        run: |
-          gh release view data >/dev/null 2>&1 || gh release create data --prerelease --title 'Daily public data' --notes 'Trades reported by members of the U.S. House and market purchases by company insiders, read every day from official reports. Not for commercial use (5 U.S.C. 13107(c)). Not investment advice.'
-          gh release upload data out/* --clobber
+on: { push: { branches: [data-job] } }
+jobs: { data: { runs-on: ubuntu-latest, steps: [ { uses: actions/checkout@v4 }, { run: python3 data/probe.py } ] } }

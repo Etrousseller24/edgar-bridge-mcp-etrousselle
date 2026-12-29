@@ -31,6 +31,15 @@ const sec = async (request) => {
   if (typeof mode === 'number' && mode > 0) { mode--; return new Response('{}', { status: 500 }); }
   if (mode === 'garbage') return new Response('<html>', { status: 200 });
   const p = u.pathname;
+  if (u.hostname === 'github.com') {
+    const row = (tk, filed, name, x = 'P|ST|1001|15000|SP') => `${tk}|2026-11-01|${filed}|${x}|${name}|CA11|D|2026/200${tk.length}|a note`;
+    const L = [row('AAPL', '2026-12-20', 'Ann Lee'), row('AAPL', '2026-12-01', 'Bob Ray', 'S*|OP|50000001||ME'), row('AAPL', '2024-01-05', 'Ann Lee'), row('AAPLX', '2026-12-20', 'Ann Lee'), row('MSFT', '2026-12-10', 'Ann Lee')];
+    if (p.endsWith('/congress.tsv')) return new Response(`head|x\n${L.join('\n')}\n`);
+    if (p.endsWith('/congress-by-member.tsv')) return new Response(`member|x\n${[...L].sort((a, b) => (a.split('|')[8] < b.split('|')[8] ? -1 : 1)).map((l) => `${l.split('|')[8]}|${l}`).join('\n')}\n`);
+    if (p.endsWith('/congress-recent.tsv')) return new Response(`head|x\n${L.filter((l) => l.includes('|2026-12')).join('\n')}\n`);
+    if (p.endsWith('/congress-members.json')) return Response.json({ updated: '2026-12-29', names: ['Ann Lee', 'Bob Ray'], members: [{ member: 'Ann Lee' }, { member: 'Bob Ray' }] });
+    if (p.endsWith('/insiders.json')) return new Response(null, { status: 404 });
+  }
   if (u.hostname === 'api.finra.org') {
     const q = await request.json(); finra.push(q);
     if (q.compareFilters?.[0].fieldValue === 'NONE') return new Response(null, { status: 204 });
@@ -73,10 +82,10 @@ const call = async (name, args) => { const r = await client.callTool({ name, arg
 const post = (server, path, body, headers = {}) => fetch(server.at(path), { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
 const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
 
-test('lists seven read-only tools with titles', async () => {
+test('lists ten read-only tools with titles', async () => {
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 7);
-  for (const t of tools) { assert.ok(t.annotations.readOnlyHint && t.annotations.title && t.name.length <= 64 && t.description.length < 420, t.name); assert.ok(t.inputSchema.required.length); }
+  assert.equal(tools.length, 10);
+  for (const t of tools) { assert.ok(t.annotations.readOnlyHint && t.annotations.title && t.name.length <= 64 && t.description.length < 420, t.name); assert.equal(t.inputSchema.type, 'object'); }
 });
 test('find_company', async () => {
   assert.deepEqual(await call('find_company', { ticker: 'ionq' }), { cik: 1824920, ticker: 'IONQ', name: 'IonQ, Inc.' });
@@ -179,6 +188,17 @@ test('protocol edges', async () => {
   assert.equal((await (await post(priv, at, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'constructor' } })).json()).error.code, -32602);
   for (const [ask, get] of [['2025-06-18', '2025-06-18'], ['2099-01-01', '2025-11-25']]) assert.equal((await (await post(priv, at, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: ask } })).json()).result.protocolVersion, get);
 });
+test('get_congress_trades by ticker, by member and the latest', async () => {
+  const a = await call('get_congress_trades', { ticker: 'aapl' });
+  assert.deepEqual(a.trades.map((t) => [t.member, t.type, t.asset, t.amount_low, t.amount_high, t.owner, t.delay_days]), [['Ann Lee', 'purchase', 'stock', 1001, 15000, 'spouse', 49], ['Bob Ray', 'partial sale', 'option', 50000001, null, 'self', 30]]);
+  assert.equal(a.trades[0].url, 'https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/2026/2004.pdf');
+  assert.equal((await call('get_congress_trades', { ticker: 'AAPL', days: 1095 })).total, 3);
+  assert.deepEqual((await call('get_congress_trades', { member: 'lee' })).trades.map((t) => t.ticker).sort(), ['AAPL', 'AAPLX', 'MSFT']);
+  assert.match((await call('get_congress_trades', { member: 'nobody' })).error, /No House member/);
+  assert.deepEqual((await call('get_congress_trades', { limit: 2 })).trades.map((t) => t.ticker).sort(), ['AAPL', 'AAPLX']);
+  assert.equal((await call('get_congress_members', { limit: 1 })).members.length, 1);
+  assert.match((await call('get_market_insider_buys', {})).error, /not ready yet/);
+});
 test('get_short_interest', async () => {
   const r = await call('get_short_interest', { ticker: 'ionq' });
   assert.deepEqual([r.name, r.periods[0].settlement_date, r.periods[0].shares_short, r.periods[0].days_to_cover, r.periods.length], ['IonQ, Inc.', '2026-12-15', 66000000, 3.3, 2]);
@@ -190,9 +210,9 @@ test('Finnhub tools appear only with a key, and never on a public server', async
   const rpc = async (server, path, method, params) => (await (await post(server, path, { jsonrpc: '2.0', id: 1, method, params })).json());
   const names = async (server, path) => (await rpc(server, path, 'tools/list')).result.tools.map((x) => x.name);
   const at = `/${KEY}/mcp`;
-  assert.equal((await names(priv, at)).length, 7);
-  assert.equal((await names(open, '/mcp')).length, 7);
-  assert.equal((await names(plus, at)).length, 10);
+  assert.equal((await names(priv, at)).length, 10);
+  assert.equal((await names(open, '/mcp')).length, 10);
+  assert.equal((await names(plus, at)).length, 13);
   assert.equal((await rpc(open, '/mcp', 'tools/call', { name: 'get_earnings', arguments: { ticker: 'IONQ' } })).error.code, -32602);
   const use = async (server, name, args) => { const r = (await rpc(server, at, 'tools/call', { name, arguments: args })).result; return r.isError ? { error: r.content[0].text } : JSON.parse(r.content[0].text); };
   const e = await use(plus, 'get_earnings', { ticker: 'brk-b' });

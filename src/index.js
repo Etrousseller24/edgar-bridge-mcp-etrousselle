@@ -3,7 +3,9 @@
 // Copyright (c) 2026 E.Trousselle. MIT License.
 // Independent project. Not affiliated with or endorsed by the U.S. SEC.
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
+// Files that data/ writes once a day. A copy of this project can point to its own with DATA_URL.
+const DATA_URL = 'https://github.com/Etrousseller24/edgar-bridge-mcp-etrousselle/releases/download/data';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 // Settings come from the Worker's variables. Never write them in this file: the repository is public.
@@ -16,7 +18,7 @@ const settings = (env) => {
   const email = str(env.CONTACT_EMAIL).trim();
   const key = str(env.ACCESS_KEY).trim();
   const open = /^(yes|true|1|si|sí)$/i.test(str(env.PUBLIC_MODE).trim());
-  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE, finnhub: open ? '' : str(env.FINNHUB_KEY).trim() };
+  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE, data: str(env.DATA_URL).trim().replace(/\/$/, '') || DATA_URL, finnhub: open ? '' : str(env.FINNHUB_KEY).trim() };
 };
 
 // ---------------------------------------------------------------- helpers
@@ -312,6 +314,69 @@ async function getShortInterest(cfg, { ticker }) {
   return { ticker: symbol, name: periods.length ? str(arr(rows)[0]?.issueName) : null, periods, source: 'FINRA consolidated short interest, reported twice a month' };
 }
 
+// ---------------------------------------------------------------- daily files: House trades and market-wide insider purchases
+async function daily(cfg, name, as) {
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try { r = await fetch(`${cfg.data}/${name}`, { headers: { accept: '*/*' }, signal: AbortSignal.timeout(20000) }); } catch { if (attempt < 1) continue; throw new UserError('The daily files did not answer in time. Try again.'); }
+    if (r.ok) return as === 'json' ? r.json() : r.text();
+    await r.body?.cancel();
+    if (r.status === 404) throw new UserError('The daily files are not ready yet. They are written once a day.');
+    if (attempt < 1) { await sleep(1000); continue; }
+    throw new UserError(`The daily files answered with error ${r.status}. Try again later.`);
+  }
+}
+const KIND = { P: 'purchase', S: 'sale', 'S*': 'partial sale', E: 'exchange' };
+const OWNER = { ME: 'self', SP: 'spouse', JT: 'joint', DC: 'dependent child' };
+function houseTrade(line) {
+  const [ticker, traded, filed, kind, cls, low, high, owner, member, seat, party, report, note] = line.split('|');
+  return { ticker, traded, filed, delay_days: Math.round((Date.parse(filed) - Date.parse(traded)) / 864e5), type: KIND[kind] || kind, asset: cls === 'OP' ? 'option' : 'stock', amount_low: value(low), amount_high: value(high), owner: OWNER[owner] || owner, member, seat, party: party || null, note: note || null, url: `https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/${report}.pdf` };
+}
+
+async function getCongressTrades(cfg, { ticker, member, days, limit }) {
+  const max = clamp(limit, 1, 400, 100);
+  const since = day(-clamp(days, 1, 1095, str(ticker) || str(member) ? 365 : 60));
+  const who = str(member).trim().toLowerCase();
+  const out = [];
+  let total = 0;
+  // The full file weighs a few megabytes. Look for the lines wanted without splitting the rest.
+  const take = (line) => { if (line.split('|', 3)[2] >= since) { total++; if (out.length < 4000) out.push(line); } };
+  // Both files are sorted by their first column, so the wanted lines are together.
+  const block = (all, first, use) => {
+    const mark = `\n${first}|`;
+    for (let i = all.indexOf(mark); i >= 0;) {
+      const end = all.indexOf('\n', i + 1);
+      use(all.slice(i + 1, end < 0 ? undefined : end));
+      if (end < 0 || !all.startsWith(mark, end)) break;
+      i = end;
+    }
+  };
+  if (str(ticker)) {
+    block(await daily(cfg, 'congress.tsv', 'text'), symbolOf(ticker), (line) => { if (!who || line.toLowerCase().includes(who)) take(line); });
+  } else if (who) {
+    if (who.length < 3) throw new UserError('member needs at least 3 letters.');
+    const [people, all] = await Promise.all([daily(cfg, 'congress-members.json', 'json'), daily(cfg, 'congress-by-member.tsv', 'text')]);
+    const names = arr(people.names).filter((n) => n.toLowerCase().includes(who)).slice(0, 5);
+    if (!names.length) throw new UserError(`No House member with stock trades matches "${str(member).slice(0, 60)}".`);
+    for (const n of names) block(all, n, (line) => take(line.slice(n.length + 1)));
+  } else {
+    for (const line of (await daily(cfg, 'congress-recent.tsv', 'text')).split('\n').slice(1)) if (line) take(line);
+  }
+  const at = (l) => l.split('|', 3);
+  out.sort((a, b) => { const x = at(a); const y = at(b); return x[2] === y[2] ? (x[1] < y[1] ? 1 : -1) : x[2] < y[2] ? 1 : -1; });
+  return { since, total, trades: out.slice(0, max).map(houseTrade), note: 'U.S. House only, from the official reports of the Clerk, which give ranges instead of amounts. Members have up to 45 days to report. Paper reports are not included. Not for commercial use.' };
+}
+
+async function getCongressMembers(cfg, { limit }) {
+  const d = await daily(cfg, 'congress-members.json', 'json');
+  return { ...d, members: arr(d.members).slice(0, clamp(limit, 1, 200, 60)) };
+}
+
+async function getMarketInsiderBuys(cfg, { limit }) {
+  const d = await daily(cfg, 'insiders.json', 'json');
+  return { ...d, companies: arr(d.companies).slice(0, clamp(limit, 1, 200, 50)), note: 'Companies where several insiders bought their own stock within the window, or where the chief executive or financial officer made a large purchase. Trades under a plan, routine trades and 10% owners are left out.' };
+}
+
 // ---------------------------------------------------------------- optional: Finnhub, with the owner's own free key
 async function finnhub(cfg, path, params, ttl) {
   const url = new URL(`https://finnhub.io/api/v1/${path}`);
@@ -395,6 +460,15 @@ const TOOLS = [
   { name: 'read_filing_excerpt', title: 'Read an excerpt', run: readFilingExcerpt, required: ['url'],
     description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document. Without a phrase, returns the beginning, which suits an earnings press release.',
     properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('Optional: 1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 8000. Default 1500') } },
+  { name: 'get_congress_trades', title: 'Get House stock trades', run: getCongressTrades,
+    description: 'Returns stock trades reported by members of the U.S. House, newest report first, by ticker, by member or the latest of all. Read once a day from official reports.',
+    properties: { ticker: text('Optional stock ticker, for example NVDA'), member: text('Optional member name or last name'), days: int('How many days back by report date, 1 to 1095. Default 365 with a filter, 60 without'), limit: int('How many trades, 1 to 400. Default 100') } },
+  { name: 'get_congress_members', title: 'Get House members who trade', run: getCongressMembers,
+    description: 'Returns the House members with the most stock trades reported in the last year: purchases, sales, how late they report and share of late reports.',
+    properties: { limit: int('How many members, 1 to 200. Default 60') } },
+  { name: 'get_market_insider_buys', title: 'Find insider buying across the market', run: getMarketInsiderBuys,
+    description: 'Returns the companies of the whole U.S. market where several insiders bought their own stock within 60 days, with who, how much and links. Read once a day from every SEC Form 4.',
+    properties: { limit: int('How many companies, 1 to 200. Default 50') } },
   { name: 'get_short_interest', title: 'Get short interest', run: getShortInterest, required: ['ticker'],
     description: 'Returns how many shares of a US stock are sold short, with days to cover and the change from the previous report, for the latest eight reports. Official FINRA data, published twice a month.',
     properties: { ticker: text('Stock ticker, for example IONQ') } },
@@ -412,7 +486,7 @@ const EXTRA = [
 ];
 const toolsFor = (cfg) => (cfg.finnhub ? [...TOOLS, ...EXTRA] : TOOLS);
 const listed = (cfg) => toolsFor(cfg).map(({ name, title, description, properties, required }) => ({
-  name, title, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  name, title, description, inputSchema: { type: 'object', properties, ...(required ? { required } : {}), additionalProperties: false },
   annotations: { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 }));
 
