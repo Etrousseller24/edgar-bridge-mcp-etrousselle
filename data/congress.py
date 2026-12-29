@@ -92,12 +92,19 @@ def parties():
     except Exception as e:
         print('No party list:', e)
         return {}
-    out = {}
+    out, names = {}, defaultdict(set)
     for p in people:
         t = p['terms'][-1]
+        names[f"{t['state']} {p['name']['last'].lower()}"].add(t.get('party', '')[:1])
         if t['type'] == 'rep':
             out[f"{t['state']}{int(t.get('district') or 0):02d}"] = (p['name']['last'].lower(), t.get('party', '')[:1])
-    return out
+    # Districts change and some members move to the Senate: then the state and last name are enough if only one party fits.
+    return {**out, **{k: ('', v.pop()) for k, v in names.items() if len(v) == 1}}
+
+
+def party(t, seats):
+    last, by_seat = t['last'].lower(), seats.get(t['seat'], ('', ''))
+    return by_seat[1] if by_seat[0] and by_seat[0] == last else seats.get(f"{t['seat'][:2]} {last}", ('', ''))[1]
 
 
 def main():
@@ -176,7 +183,7 @@ def finish(trades, docs, today):
     for t in trades:
         t['name'] = tidy(t['name'])
     seats = parties()
-    line = lambda t: '|'.join([t['ticker'], t['traded'], t['filed'], t['kind'], t['class'], str(t['low']), str(BANDS[t['low']] or ''), t['owner'], t['name'], t['seat'], (seats.get(t['seat'], ('', ''))[1] if seats.get(t['seat'], ('',))[0] in t['name'].lower() else ''), t['doc'], t['note']])
+    line = lambda t: '|'.join([t['ticker'], t['traded'], t['filed'], t['kind'], t['class'], str(t['low']), str(BANDS[t['low']] or ''), t['owner'], t['name'], t['seat'], party(t, seats), t['doc'], t['note']])
     stocks = [t for t in trades if t['ticker'] and t['class'] in ('ST', 'OP')]
     head = 'ticker|traded|filed|kind|class|low|high|owner|member|seat|party|report|note'
     save('congress.tsv', head + '\n' + '\n'.join(line(t) for t in sorted(stocks, key=lambda t: (t['ticker'], [-ord(c) for c in t['filed']]))) + '\n')

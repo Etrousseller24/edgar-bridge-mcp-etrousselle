@@ -3,7 +3,7 @@
 // Copyright (c) 2026 E.Trousselle. MIT License.
 // Independent project. Not affiliated with or endorsed by the U.S. SEC.
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 // Files that data/ writes once a day. A copy of this project can point to its own with DATA_URL.
 const DATA_URL = 'https://github.com/Etrousseller24/edgar-bridge-mcp-etrousselle/releases/download/data';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -519,9 +519,9 @@ async function getEarnings(cfg, { ticker }) {
   const when = { bmo: 'before market open', amc: 'after market close', dmh: 'during market hours' };
   return {
     ticker: symbol,
-    history: arr(past).filter((x) => isDate(x.period)).map((x) => ({ quarter_end: x.period, eps_actual: value(x.actual), eps_estimate: value(x.estimate), surprise_pct: value(x.surprisePercent) })).sort((a, b) => (a.quarter_end < b.quarter_end ? 1 : -1)),
-    next: next ? { date: next.date, time: when[next.hour] || null, eps_estimate: value(next.epsEstimate), revenue_estimate: value(next.revenueEstimate) } : null,
-    source: 'Finnhub. Earnings per share are usually adjusted (non-GAAP).',
+    history: arr(past).filter((x) => isDate(x.period)).map((x) => ({ quarter_end: x.period, fiscal_year: value(x.year), fiscal_quarter: value(x.quarter), eps_actual: value(x.actual), eps_estimate: value(x.estimate), surprise_pct: value(x.surprisePercent) })).sort((a, b) => (a.quarter_end < b.quarter_end ? 1 : -1)),
+    next: next ? { date: next.date, fiscal_year: value(next.year), fiscal_quarter: value(next.quarter), time: when[next.hour] || null, eps_estimate: value(next.epsEstimate), revenue_estimate: value(next.revenueEstimate) } : null,
+    source: 'Finnhub. Earnings per share are usually adjusted (non-GAAP). quarter_end is the end of the calendar quarter, so it can fall after the report date when the fiscal year is different. Match by fiscal quarter.',
   };
 }
 

@@ -48,8 +48,8 @@ const sec = async (request) => {
     const key = request.headers.get('x-finnhub-token');
     if (key !== 'fh_key') return new Response('{}', { status: 401 });
     assert.ok(!u.href.includes('fh_key'));
-    if (p.endsWith('/stock/earnings')) return Response.json([{ actual: 1.4, estimate: 1.3, period: '2026-06-30', surprisePercent: 7.69 }, { actual: null, estimate: 1.5, period: '2026-09-30', surprisePercent: null }]);
-    if (p.endsWith('/calendar/earnings')) return Response.json({ earningsCalendar: [{ date: ago(-30), hour: 'amc', epsEstimate: 1.6, revenueEstimate: 5e9 }] });
+    if (p.endsWith('/stock/earnings')) return Response.json([{ actual: 1.4, estimate: 1.3, period: '2026-06-30', quarter: 1, year: 2027, surprisePercent: 7.69 }, { actual: null, estimate: 1.5, period: '2026-09-30', surprisePercent: null }]);
+    if (p.endsWith('/calendar/earnings')) return Response.json({ earningsCalendar: [{ date: ago(-30), hour: 'amc', quarter: 3, year: 2027, epsEstimate: 1.6, revenueEstimate: 5e9 }] });
     if (p.endsWith('/company-news')) return Response.json([{ datetime: 1798560000, headline: 'Old &amp; new', source: 'Reuters', summary: '<b>x</b>', url: 'https://example.com/a' }, { datetime: 1798570000, headline: 'Later', source: 'CNBC', summary: '', url: 'https://example.com/b' }, { datetime: 1, headline: 'Bad', url: 'javascript:1' }]);
     return Response.json([{ period: '2026-11-01', strongBuy: 1, buy: 2, hold: 3, sell: 0, strongSell: 0 }, { period: '2026-12-01', strongBuy: 2, buy: 2, hold: 3, sell: 0, strongSell: 0 }]);
   }
@@ -242,7 +242,7 @@ test('Finnhub tools appear only with a key, and never on a public server', async
   assert.equal((await rpc(open, '/mcp', 'tools/call', { name: 'get_earnings', arguments: { ticker: 'IONQ' } })).error.code, -32602);
   const use = async (server, name, args) => { const r = (await rpc(server, at, 'tools/call', { name, arguments: args })).result; return r.isError ? { error: r.content[0].text } : JSON.parse(r.content[0].text); };
   const e = await use(plus, 'get_earnings', { ticker: 'brk-b' });
-  assert.deepEqual([e.ticker, e.history[0].quarter_end, e.history[0].eps_actual, e.history[1].eps_actual, e.next.time], ['BRK.B', '2026-09-30', null, 1.4, 'after market close']);
+  assert.deepEqual([e.ticker, e.history[0].quarter_end, e.history[0].eps_actual, e.history[1].eps_actual, e.history[1].fiscal_quarter, e.next.fiscal_year, e.next.time], ['BRK.B', '2026-09-30', null, 1.4, 1, 2027, 'after market close']);
   const n = await use(plus, 'get_company_news', { ticker: 'IONQ' });
   assert.deepEqual(n.news.map((x) => x.headline), ['Later', 'Old & new']);
   assert.equal((await use(plus, 'get_analyst_ratings', { ticker: 'IONQ' })).months[0].month, '2026-12');
