@@ -3,7 +3,9 @@
 // Copyright (c) 2026 E.Trousselle. MIT License.
 // Independent project. Not affiliated with or endorsed by the U.S. SEC.
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
+// Files that data/ writes once a day. A copy of this project can point to its own with DATA_URL.
+const DATA_URL = 'https://github.com/Etrousseller24/edgar-bridge-mcp-etrousselle/releases/download/data';
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 // Settings come from the Worker's variables. Never write them in this file: the repository is public.
@@ -12,11 +14,12 @@ const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 //   PUBLIC_MODE    optional  "yes" opens /mcp to everyone and ignores ACCESS_KEY.
 //   FINNHUB_KEY    optional  A free Finnhub key adds three tools: earnings against estimates, company news and analyst ratings.
 //                            Ignored in public mode, because Finnhub's free plan is for personal use.
+//   MARKET_SCAN    optional  "yes" reads every Form 4 of the market, little by little, to find insider buying.
 const settings = (env) => {
   const email = str(env.CONTACT_EMAIL).trim();
   const key = str(env.ACCESS_KEY).trim();
   const open = /^(yes|true|1|si|sí)$/i.test(str(env.PUBLIC_MODE).trim());
-  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE, finnhub: open ? '' : str(env.FINNHUB_KEY).trim() };
+  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE, market: env.MARKET, scan: !!env.MARKET && /^yes$/i.test(str(env.MARKET_SCAN).trim()), data: str(env.DATA_URL).trim().replace(/\/$/, '') || DATA_URL, finnhub: open ? '' : str(env.FINNHUB_KEY).trim() };
 };
 
 // ---------------------------------------------------------------- helpers
@@ -78,7 +81,7 @@ async function takeTurn(cfg) {
 // Keep good answers, never errors: a stored error would come back on every retry until it expired.
 const keep = (ttl) => ({ cacheEverything: true, cacheTtlByStatus: { '200-299': ttl, 404: ttl, '300-399': -1, '400-403': -1, '405-599': -1 } });
 
-async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false, tries = 2 } = {}) {
+async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false, tries = 2, missing = false } = {}) {
   if (!cfg.emailOk) throw new UserError('This server is not ready: its owner still has to set CONTACT_EMAIL.');
   for (let attempt = 0; ; attempt++) {
     await takeTurn(cfg);
@@ -94,7 +97,9 @@ async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false, tries 
       throw new UserError('The SEC did not answer in time. Try again.');
     }
     if (r.ok) return as === 'json' ? r.json() : r.text();
-    if (r.status === 404 && optional) return null;
+    if (r.status === 404 && (optional || missing)) return null;
+    // The archive answers 403 with an AccessDenied note when a file does not exist. A real refusal looks different.
+    if (missing && r.status === 403 && /AccessDenied|NoSuchKey/.test(await r.clone().text())) return null;
     if (r.status === 404) throw new UserError('The SEC has no data at that address. Check the CIK or the link.');
     if (r.status >= 500 ? attempt < tries - 1 : attempt < 1 && (r.status === 403 || r.status === 429)) {
       await r.body?.cancel();
@@ -312,6 +317,172 @@ async function getShortInterest(cfg, { ticker }) {
   return { ticker: symbol, name: periods.length ? str(arr(rows)[0]?.issueName) : null, periods, source: 'FINRA consolidated short interest, reported twice a month' };
 }
 
+// ---------------------------------------------------------------- daily files: House trades and market-wide insider purchases
+async function daily(cfg, name, as) {
+  for (let attempt = 0; ; attempt++) {
+    let r;
+    try { r = await fetch(`${cfg.data}/${name}`, { headers: { accept: '*/*' }, signal: AbortSignal.timeout(20000) }); } catch { if (attempt < 1) continue; throw new UserError('The daily files did not answer in time. Try again.'); }
+    if (r.ok) return as === 'json' ? r.json() : r.text();
+    await r.body?.cancel();
+    if (r.status === 404) throw new UserError('The daily files are not ready yet. They are written once a day.');
+    if (attempt < 1) { await sleep(1000); continue; }
+    throw new UserError(`The daily files answered with error ${r.status}. Try again later.`);
+  }
+}
+const KIND = { P: 'purchase', S: 'sale', 'S*': 'partial sale', E: 'exchange' };
+const OWNER = { ME: 'self', SP: 'spouse', JT: 'joint', DC: 'dependent child' };
+function houseTrade(line) {
+  const [ticker, traded, filed, kind, cls, low, high, owner, member, seat, party, report, note] = line.split('|');
+  return { ticker, traded, filed, delay_days: Math.round((Date.parse(filed) - Date.parse(traded)) / 864e5), type: KIND[kind] || kind, asset: cls === 'OP' ? 'option' : 'stock', amount_low: value(low), amount_high: value(high), owner: OWNER[owner] || owner, member, seat, party: party || null, note: note || null, url: `https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/${report}.pdf` };
+}
+
+async function getCongressTrades(cfg, { ticker, member, days, limit }) {
+  const max = clamp(limit, 1, 400, 100);
+  const since = day(-clamp(days, 1, 1095, str(ticker) || str(member) ? 365 : 60));
+  const who = str(member).trim().toLowerCase();
+  const out = [];
+  let total = 0;
+  // The full file weighs a few megabytes. Look for the lines wanted without splitting the rest.
+  const take = (line) => { if (line.split('|', 3)[2] >= since) { total++; if (out.length < 4000) out.push(line); } };
+  // Both files are sorted by their first column, so the wanted lines are together.
+  const block = (all, first, use) => {
+    const mark = `\n${first}|`;
+    for (let i = all.indexOf(mark); i >= 0;) {
+      const end = all.indexOf('\n', i + 1);
+      use(all.slice(i + 1, end < 0 ? undefined : end));
+      if (end < 0 || !all.startsWith(mark, end)) break;
+      i = end;
+    }
+  };
+  if (str(ticker)) {
+    block(await daily(cfg, 'congress.tsv', 'text'), symbolOf(ticker), (line) => { if (!who || line.toLowerCase().includes(who)) take(line); });
+  } else if (who) {
+    if (who.length < 3) throw new UserError('member needs at least 3 letters.');
+    const [people, all] = await Promise.all([daily(cfg, 'congress-members.json', 'json'), daily(cfg, 'congress-by-member.tsv', 'text')]);
+    const names = arr(people.names).filter((n) => n.toLowerCase().includes(who)).slice(0, 5);
+    if (!names.length) throw new UserError(`No House member with stock trades matches "${str(member).slice(0, 60)}".`);
+    for (const n of names) block(all, n, (line) => take(line.slice(n.length + 1)));
+  } else {
+    // This file is sorted by report date, newest first: stop as soon as there are enough.
+    const all = await daily(cfg, 'congress-recent.tsv', 'text');
+    for (let i = all.indexOf('\n') + 1; i > 0 && i < all.length && total <= max;) { const end = all.indexOf('\n', i); take(all.slice(i, end < 0 ? undefined : end)); i = end + 1; }
+  }
+  const at = (l) => l.split('|', 3);
+  out.sort((a, b) => { const x = at(a); const y = at(b); return x[2] === y[2] ? (x[1] < y[1] ? 1 : -1) : x[2] < y[2] ? 1 : -1; });
+  const more = total > max;
+  return { since, ...(str(ticker) || who ? { total } : {}), more, trades: out.slice(0, max).map(houseTrade), note: 'U.S. House only, from the official reports of the Clerk, which give ranges instead of amounts. Members have up to 45 days to report. Paper reports are not included. Not for commercial use.' };
+}
+
+async function getMarketInsiderBuys(cfg, { limit }) {
+  if (!cfg.scan) throw new UserError('The market scan is off. The owner can turn it on with MARKET_SCAN = yes.');
+  const d = await market(cfg, 'report', { since: day(-WINDOW), limit: clamp(limit, 1, 100, 40) });
+  return { window_days: WINDOW, ...d, note: 'Companies where several insiders bought their own stock within the window, or where the chief executive or financial officer bought at least $250,000. From every SEC Form 4, code P, which also covers private purchases. Trades under a plan, small monthly habits and 10% owners are left out. While forms_left is above zero, or from is recent, the picture is incomplete.' };
+}
+
+async function getCongressMembers(cfg, { limit }) {
+  const d = await daily(cfg, 'congress-members.json', 'json');
+  return { ...d, members: arr(d.members).slice(0, clamp(limit, 1, 200, 60)) };
+}
+
+// ---------------------------------------------------------------- insider buying across the market
+const KEEP = 75;
+const WINDOW = 60;
+const FORMS_PER_VISIT = 16;
+const BOSS = /chief exec|\bceo\b|chief fin|\bcfo\b|^president|(?:&|and) president/i;
+
+/** Remembers which forms were read and the purchases found. Lives in the owner's own Cloudflare account. */
+export class Market {
+  constructor(state) {
+    this.sql = state.storage.sql;
+    this.sql.exec('CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, forms TEXT, pos INTEGER, total INTEGER)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS buys (id TEXT PRIMARY KEY, filed TEXT, cik INTEGER, ticker TEXT, company TEXT, owner TEXT, name TEXT, role TEXT, boss INTEGER, big INTEGER, plan INTEGER, shares REAL, usd REAL, before REAL, last TEXT, url TEXT)');
+  }
+  async fetch(request) {
+    const { action, ...a } = await request.json();
+    return Response.json(this[action](a));
+  }
+  /** What to do now: read the next forms, or ask for the list of a day. */
+  next({ days, count }) {
+    this.sql.exec('DELETE FROM days WHERE day < ?', days.at(-1));
+    this.sql.exec('DELETE FROM buys WHERE filed < ?', days.at(-1));
+    this.sql.exec("DELETE FROM days WHERE forms LIKE 'again %' AND CAST(substr(forms, 7) AS INTEGER) < ?", Date.now());
+    const open = this.sql.exec('SELECT day, forms, pos FROM days WHERE pos < total ORDER BY day DESC LIMIT 1').toArray()[0];
+    if (open) return { day: open.day, pos: open.pos, forms: JSON.parse(open.forms).slice(open.pos, open.pos + count) };
+    const known = new Set(this.sql.exec('SELECT day FROM days').toArray().map((x) => x.day));
+    return { list: days.find((d) => !known.has(d)) || null };
+  }
+  plan({ day: d, forms, again }) { this.sql.exec('INSERT OR REPLACE INTO days VALUES (?, ?, 0, ?)', d, forms ? JSON.stringify(forms) : again ? `again ${Date.now() + 72e5}` : '[]', forms?.length || 0); return {}; }
+  done({ day: d, pos, buys }) {
+    for (const b of buys) this.sql.exec('INSERT OR IGNORE INTO buys VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', b.id, b.filed, b.cik, b.ticker, b.company, b.owner, b.name, b.role, b.boss, b.big, b.plan, b.shares, b.usd, b.before, b.last, b.url);
+    this.sql.exec('UPDATE days SET pos = ?, forms = CASE WHEN ? >= total THEN \'[]\' ELSE forms END WHERE day = ?', pos, pos, d);
+    return {};
+  }
+  report({ since, limit }) {
+    // One row per person. Small purchases repeated in three different months are a habit, not a decision.
+    const people = `SELECT cik, owner, max(ticker) ticker, max(company) company, max(name) name, max(role) role, max(boss) boss, sum(usd) usd, sum(shares) shares, min(before) before, max(last) last, max(url) url
+      FROM buys WHERE last >= ? AND big = 0 AND plan = 0 AND usd < 2e9 AND ticker GLOB '[A-Z]*' AND ticker NOT IN ('NONE', 'NA', 'N/A') GROUP BY cik, owner
+      HAVING sum(usd) >= 20000 AND NOT (count(DISTINCT substr(last, 1, 7)) >= 3 AND max(usd) < 50000)`;
+    const companies = this.sql.exec(`SELECT cik, max(ticker) ticker, max(company) company, count(*) buyers, max(boss) boss, sum(usd) usd, max(last) last FROM (${people}) GROUP BY cik
+      HAVING (count(*) >= 2 AND sum(usd) >= 100000) OR (max(boss) = 1 AND sum(usd) >= 250000)
+      ORDER BY (count(*) >= 3 AND sum(usd) >= 200000) DESC, count(*) DESC, sum(usd) DESC LIMIT ?`, since, limit).toArray();
+    const rows = companies.length ? this.sql.exec(`SELECT * FROM (${people}) WHERE cik IN (${companies.map((c) => +c.cik).join(',')}) ORDER BY usd DESC`, since).toArray() : [];
+    const seen = this.sql.exec('SELECT min(CASE WHEN total > 0 THEN day END) first, max(CASE WHEN total > 0 THEN day END) last, count(CASE WHEN total > 0 THEN 1 END) days, sum(pos) forms, sum(total - pos) pending FROM days').toArray()[0];
+    return {
+      from: seen.first, to: seen.last, days: seen.days, forms_read: seen.forms || 0, forms_left: seen.pending || 0,
+      companies: companies.map((c) => ({
+        ticker: c.ticker, cik: c.cik, company: c.company, buyers: c.buyers, boss: !!c.boss, usd: Math.round(c.usd), last: c.last,
+        people: rows.filter((p) => p.cik === c.cik).slice(0, 6).map((p) => ({ name: p.name, role: p.role, usd: Math.round(p.usd), increase: p.before > 0 ? Math.round((p.shares / p.before) * 1000) / 1000 : null, last: p.last, url: p.url })),
+      })),
+    };
+  }
+}
+const market = async (cfg, action, args) => (await cfg.market.get(cfg.market.idFromName('all')).fetch('https://market/', { method: 'POST', body: JSON.stringify({ action, ...args }) })).json();
+
+/** The purchases of one Form 4, in one row, or null. */
+function purchase(doc, path, filed) {
+  if (!/<transactionCode>\s*P\s*</.test(doc)) return null;
+  let shares = 0; let usd = 0; let before = null; let last = '';
+  for (const [, x] of doc.matchAll(/<nonDerivativeTransaction>([\s\S]*?)<\/nonDerivativeTransaction>/g)) {
+    const n = number(field(x, 'transactionShares')); const price = number(field(x, 'transactionPricePerShare'));
+    if (field(x, 'transactionCode') !== 'P' || !n || !price) continue;
+    const after = number(field(x, 'sharesOwnedFollowingTransaction'));
+    shares += n; usd += n * price;
+    if (after !== null) before = Math.min(before ?? Infinity, Math.max(0, after - n));
+    const d = field(x, 'transactionDate').slice(0, 10); if (d > last) last = d;
+  }
+  if (!last) return null;
+  const officer = yes(field(doc, 'isOfficer')); const director = yes(field(doc, 'isDirector'));
+  const role = field(doc, 'officerTitle') || (director ? 'Director' : yes(field(doc, 'isTenPercentOwner')) ? '10% owner' : '');
+  const id = path.split('/').pop().replace('.txt', '');
+  return { id, filed, cik: +field(doc, 'issuerCik'), ticker: field(doc, 'issuerTradingSymbol').toUpperCase().slice(0, 12), company: field(doc, 'issuerName').slice(0, 80), owner: field(doc, 'rptOwnerCik'), name: field(doc, 'rptOwnerName').slice(0, 60), role: role.slice(0, 60), boss: BOSS.test(role) ? 1 : 0, big: !officer && !director ? 1 : 0, plan: yes(field(doc, 'aff10b5One')) ? 1 : 0, shares, usd, before, last, url: `https://www.sec.gov/Archives/${path.split('/').slice(0, 3).join('/')}/${id.replace(/-/g, '')}/${id}-index.htm` };
+}
+
+/** One short visit: a day's list or a few dozen forms. Everything is asked once, declared and within the SEC limit. */
+async function scan(cfg) {
+  const days = [];
+  for (let i = 0; i > -KEEP; i--) { const d = day(i); const w = new Date(`${d}T12:00:00Z`).getUTCDay(); if (w && w < 6) days.push(d); }
+  const job = await market(cfg, 'next', { days, count: FORMS_PER_VISIT });
+  if (job.list) {
+    const d = job.list;
+    const text = await sec(cfg, `https://www.sec.gov/Archives/edgar/daily-index/${d.slice(0, 4)}/QTR${Math.ceil(+d.slice(5, 7) / 3)}/form.${d.replace(/-/g, '')}.idx`, { ttl: 3600, as: 'text', missing: true });
+    // Today's list comes out at night, so ask again later. A holiday never has one.
+    const forms = text === null ? null : [...new Set(text.slice(Math.max(0, text.indexOf('\n4  '))).split(/\n(?!4  )/, 1)[0].match(/edgar\/data\/\d+\/[\d-]+\.txt/g) || [])];
+    // The same form is listed under the company and under each person.
+    const once = forms && [...new Map(forms.map((p) => [p.split('/').pop(), p])).values()];
+    await market(cfg, 'plan', { day: d, forms: once, again: d >= day(-3) });
+    return once ? `${d}: ${once.length} forms to read` : `${d}: no list`;
+  }
+  if (!job.forms?.length) return 'up to date';
+  const buys = [];
+  let failed = 0;
+  await eachLimited(job.forms, 6, async (path) => {
+    try { const b = purchase(await sec(cfg, `https://www.sec.gov/Archives/${path}`, { ttl: 60, as: 'text' }), path, job.day); if (b) buys.push(b); } catch (e) { if (!(e instanceof UserError)) throw e; failed++; }
+  });
+  // If the SEC is refusing, leave these forms for the next visit.
+  if (failed > job.forms.length / 4) return 'later';
+  await market(cfg, 'done', { day: job.day, pos: job.pos + job.forms.length, buys });
+  return `${job.day}: ${job.forms.length} forms, ${buys.length} purchases`;
+}
 // ---------------------------------------------------------------- optional: Finnhub, with the owner's own free key
 async function finnhub(cfg, path, params, ttl) {
   const url = new URL(`https://finnhub.io/api/v1/${path}`);
@@ -395,9 +566,20 @@ const TOOLS = [
   { name: 'read_filing_excerpt', title: 'Read an excerpt', run: readFilingExcerpt, required: ['url'],
     description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document. Without a phrase, returns the beginning, which suits an earnings press release.',
     properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('Optional: 1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 8000. Default 1500') } },
+  { name: 'get_congress_trades', title: 'Get House stock trades', run: getCongressTrades,
+    description: 'Returns stock trades reported by members of the U.S. House, newest report first, by ticker, by member or the latest of all. Read once a day from official reports.',
+    properties: { ticker: text('Optional stock ticker, for example NVDA'), member: text('Optional member name or last name'), days: int('How many days back by report date, 1 to 1095. Default 365 with a filter, 60 without'), limit: int('How many trades, 1 to 400. Default 100') } },
+  { name: 'get_congress_members', title: 'Get House members who trade', run: getCongressMembers,
+    description: 'Returns the House members with the most stock trades reported in the last year: purchases, sales, how late they report and share of late reports.',
+    properties: { limit: int('How many members, 1 to 200. Default 60') } },
   { name: 'get_short_interest', title: 'Get short interest', run: getShortInterest, required: ['ticker'],
     description: 'Returns how many shares of a US stock are sold short, with days to cover and the change from the previous report, for the latest eight reports. Official FINRA data, published twice a month.',
     properties: { ticker: text('Stock ticker, for example IONQ') } },
+];
+const SCAN = [
+  { name: 'get_market_insider_buys', title: 'Find insider buying across the market', run: getMarketInsiderBuys,
+    description: 'Returns the companies of the whole U.S. market where several insiders bought their own stock within 60 days, with who, how much and links. Read from every SEC Form 4.',
+    properties: { limit: int('How many companies, 1 to 100. Default 40') } },
 ];
 const EXTRA = [
   { name: 'get_earnings', title: 'Get earnings against estimates', run: getEarnings, required: ['ticker'],
@@ -410,9 +592,9 @@ const EXTRA = [
     description: 'Returns how many analysts rated a stock buy, hold or sell in each of the last six months, from Finnhub.',
     properties: { ticker: text('Stock ticker, for example IONQ') } },
 ];
-const toolsFor = (cfg) => (cfg.finnhub ? [...TOOLS, ...EXTRA] : TOOLS);
+const toolsFor = (cfg) => [...TOOLS, ...(cfg.scan ? SCAN : []), ...(cfg.finnhub ? EXTRA : [])];
 const listed = (cfg) => toolsFor(cfg).map(({ name, title, description, properties, required }) => ({
-  name, title, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  name, title, description, inputSchema: { type: 'object', properties, ...(required ? { required } : {}), additionalProperties: false },
   annotations: { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 }));
 
@@ -474,8 +656,8 @@ async function mcp(request, url, cfg) {
 
 // ---------------------------------------------------------------- setup page
 const WORDS = {
-  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', short: 'Short interest', shorts: (d, m) => `IonQ on ${d}: ${m} million shares`, equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, next: (d) => (d ? `Apple reports next on ${d}` : 'Connected'), email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
-  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', short: 'Ventas en corto', shorts: (d, m) => `IonQ al ${d}: ${m} millones de acciones`, equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, next: (d) => (d ? `Apple reporta el ${d}` : 'Conectado'), email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
+  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', short: 'Short interest', house: 'House trades', houses: (d, n) => `Updated on ${d}, ${n} members`, scan: 'Market insiders', scans: (n, d) => (n ? `${n} forms read, back to ${d}` : 'On. It starts within a minute'), shorts: (d, m) => `IonQ on ${d}: ${m} million shares`, equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, next: (d) => (d ? `Apple reports next on ${d}` : 'Connected'), email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
+  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', short: 'Ventas en corto', house: 'Congreso', houses: (d, n) => `Actualizado el ${d}, ${n} congresistas`, scan: 'Directivos del mercado', scans: (n, d) => (n ? `${n} formatos leídos, desde el ${d}` : 'Encendido. Empieza en un minuto'), shorts: (d, m) => `IonQ al ${d}: ${m} millones de acciones`, equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, next: (d) => (d ? `Apple reporta el ${d}` : 'Conectado'), email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
 };
 
 async function setupPage(request, url, cfg, path) {
@@ -493,6 +675,8 @@ async function setupPage(request, url, cfg, path) {
     await test(w.figures, async () => { const r = (await getFinancialFacts(cfg, { cik: 1824920, concepts: ['StockholdersEquity'] })).facts.StockholdersEquity.rows.at(-1); return w.equity(r[1], (r[2] / 1e9).toFixed(2)); });
     await test(w.search, async () => w.found((await searchFilingText(cfg, { query: '"disclosure controls" "not effective"', cik: 1824920, forms: ['10-K', '10-Q'] })).total));
     await test(w.short, async () => { const p = (await getShortInterest(cfg, { ticker: 'IONQ' })).periods[0]; if (!p) throw new UserError(w.down); return w.shorts(p.settlement_date, (p.shares_short / 1e6).toFixed(1)); });
+    await test(w.house, async () => { const d = await daily(cfg, 'congress-members.json', 'json'); return w.houses(d.updated, arr(d.names).length); });
+    if (cfg.scan) await test(w.scan, async () => { const d = await market(cfg, 'report', { since: day(-WINDOW), limit: 1 }); return w.scans(d.forms_read, d.from); });
     if (cfg.finnhub) await test('Finnhub', async () => w.next((await getEarnings(cfg, { ticker: 'AAPL' })).next?.date));
   }
   const good = !missing && rows.every((r) => r[1]);
@@ -512,5 +696,10 @@ export default {
     // Before it is configured, the root explains what is missing. After that, it says nothing.
     if (request.method === 'GET' && path === '' && !ready) return setupPage(request, url, cfg, '');
     return new Response('Nothing here.', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  },
+  async scheduled(event, env) {
+    const cfg = settings(env || {});
+    if (!cfg.scan || !cfg.emailOk) return;
+    try { console.log(await scan(cfg)); } catch (e) { console.warn('scan:', e?.message); }
   },
 };

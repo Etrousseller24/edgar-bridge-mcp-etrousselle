@@ -8,6 +8,8 @@
   // "yes" opens the server to everyone at /mcp. Read "Running a public server" in the README first.
   "vars": { "PUBLIC_MODE": "no" },
   // One shared queue, so all copies of the Worker together respect the SEC limit.
-  "durable_objects": { "bindings": [{ "name": "PACE", "class_name": "Pace" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Pace"] }]
+  "durable_objects": { "bindings": [{ "name": "PACE", "class_name": "Pace" }, { "name": "MARKET", "class_name": "Market" }] },
+  // Wakes up every minute. It does nothing unless MARKET_SCAN is "yes".
+  "triggers": { "crons": ["* * * * *"] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Pace"] }, { "tag": "v2", "new_sqlite_classes": ["Market"] }]
 }

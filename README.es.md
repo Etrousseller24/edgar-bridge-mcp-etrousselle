@@ -26,10 +26,14 @@ Es un servidor [MCP](https://modelcontextprotocol.io) pequeño y de solo lectura
 | `search_filing_text` | Reportes que contienen una frase exacta |
 | `read_filing_excerpt` | El texto alrededor de esa frase, o el inicio del documento, listo para citar |
 | `get_short_interest` | Acciones vendidas en corto y días para cubrirlas, de FINRA, dos veces al mes |
+| `get_congress_trades` | Operaciones con acciones que reportan los miembros de la Cámara de Representantes de EE. UU., por ticker, por persona o las últimas |
+| `get_congress_members` | Quiénes operan más y con cuánto retraso lo reportan |
 
 Todas solo leen. Ninguna puede cambiar nada.
 
 **Extra opcional.** Agrega una clave gratuita de [Finnhub](https://finnhub.io/register) como secreto con el nombre `FINNHUB_KEY` y aparecen tres más: `get_earnings` (resultados contra estimados y próximo reporte), `get_company_news` (noticias) y `get_analyst_ratings` (opinión de analistas). En servidores públicos quedan apagadas, porque el plan gratis de Finnhub es para uso personal.
+
+**Compras de directivos en todo el mercado.** Agrega un secreto con el nombre `MARKET_SCAN` y el valor `yes`, y el puente lee todos los formatos 4 del mercado, 16 por minuto, para encontrar empresas donde varios directivos están comprando. Aparece una herramienta más, `get_market_insider_buys`. Leer los primeros tres meses toma unos tres días. Cabe en el plan gratis de Cloudflare.
 
 ## Instalación
 
@@ -52,6 +56,15 @@ Necesitas una cuenta gratuita de [Cloudflare](https://dash.cloudflare.com/sign-u
 - **Lo que EDGAR no tiene:** precios de acciones, estimados de analistas y transcripciones de llamadas.
 - **Las empresas extranjeras** suelen reportar con `ifrs-full` en vez de `us-gaap`. Usa `ifrs-full:Revenue`.
 - Es información, no asesoría de inversión.
+
+## Operaciones del Congreso
+
+Una vez al día, el proceso de [`data/`](data) lee los [reportes oficiales de la Cámara](https://disclosures-clerk.house.gov/FinancialDisclosure) y deja el resultado en la [versión "data"](../../releases/tag/data). Lo que hay que saber:
+
+- Cubre la Cámara de Representantes, no el Senado.
+- Los reportes dan rangos, no montos, y hay hasta 45 días para presentarlos.
+- Los reportes en papel son imágenes escaneadas. Se cuentan, nunca se adivinan.
+- La ley prohíbe usar estos reportes con fines comerciales (5 U.S.C. 13107(c)).
 
 ## Aviso
 

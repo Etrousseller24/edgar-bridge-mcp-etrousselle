@@ -1,0 +1,30 @@
+# Reads official public reports once a day and leaves the results in the "data" release. Author: E.Trousselle
+name: data
+on:
+  schedule: [{ cron: '23 9 * * *' }]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['data/**', '.github/workflows/data.yml']
+permissions:
+  contents: write
+concurrency: { group: data }
+jobs:
+  data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env: { GH_TOKEN: '${{ github.token }}', OUT: '${{ github.workspace }}/out' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install -q pdfplumber==0.11.4
+      - name: Bring what earlier runs left
+        run: mkdir -p out && (gh release download data --dir out --clobber || echo 'First run')
+      - run: python data/congress.py
+      - name: Leave the results
+        run: |
+          gh release view data >/dev/null 2>&1 || gh release create data --prerelease --title 'House stock trades, updated daily' --notes 'Stock trades reported by members of the U.S. House, read every day from the official reports of the Clerk. Not for commercial use (5 U.S.C. 13107(c)). Not investment advice.'
+          rm -f out/insiders*
+          for f in insiders.json insiders-days.json insiders-buys.json; do gh release delete-asset data $f -y 2>/dev/null || true; done
+          gh release upload data out/* --clobber

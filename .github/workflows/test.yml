@@ -13,4 +13,5 @@ jobs:
         with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: npm test
+      - run: python3 data/test_congress.py
       - run: npx wrangler deploy --dry-run

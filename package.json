@@ -1,6 +1,6 @@
 {
   "name": "edgar-bridge-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Read-only MCP server for SEC EDGAR: reported figures, filings, insider trades and full-text search. Runs free on your own Cloudflare account.",
   "type": "module",
   "private": true,
@@ -44,6 +44,7 @@
         "description": "Invent a private key of 16 to 80 letters, numbers, `-` or `_`. It becomes part of your address, so do not share it."
       },
       "FINNHUB_KEY": { "description": "Optional. A free [Finnhub](https://finnhub.io/register) key adds earnings against estimates, company news and analyst ratings." },
+      "MARKET_SCAN": { "description": "Optional. Write yes to read every Form 4 of the market, little by little, and find insider buying." },
       "PACE": {
         "description": "Keeps requests under the SEC limit. Leave it as it is."
       },

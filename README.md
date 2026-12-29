@@ -26,10 +26,14 @@ A small, read-only [MCP](https://modelcontextprotocol.io) server that runs free 
 | `search_filing_text` | Filings that contain an exact phrase |
 | `read_filing_excerpt` | The text around that phrase, or the beginning of the document, ready to quote |
 | `get_short_interest` | Shares sold short and days to cover, from FINRA, twice a month |
+| `get_congress_trades` | Stock trades reported by members of the U.S. House, by ticker, by member or the latest |
+| `get_congress_members` | Which House members trade the most and how late they report |
 
 All of them only read. None can change anything.
 
 **Optional extra.** Add a free [Finnhub](https://finnhub.io/register) key as a secret named `FINNHUB_KEY` and three more tools appear: `get_earnings` (results against estimates and the next report date), `get_company_news` and `get_analyst_ratings`. They stay off on public servers, because Finnhub's free plan is for personal use.
+
+**Insider buying across the market.** Add a secret named `MARKET_SCAN` with the value `yes` and the bridge reads every Form 4 of the market, 16 a minute, to find companies where several insiders are buying. One more tool appears, `get_market_insider_buys`. The first three months take about three days to read. It fits in Cloudflare's free plan.
 
 ## Set it up
 
@@ -72,6 +76,15 @@ cp .dev.vars.example .dev.vars && npm run dev
 ```
 
 Pull requests are welcome. Keep it small, read-only and free of dependencies.
+
+## House trades
+
+Once a day, the job in [`data/`](data) reads the [official reports of the Clerk of the House](https://disclosures-clerk.house.gov/FinancialDisclosure) and leaves the result in the [data release](../../releases/tag/data). Things to know:
+
+- It covers the House, not the Senate.
+- Reports give ranges, not amounts, and members have up to 45 days to file them.
+- Paper reports are scanned images. They are counted, never guessed.
+- By law, these reports may not be used for commercial purposes (5 U.S.C. 13107(c)).
 
 ## Disclaimer
 
