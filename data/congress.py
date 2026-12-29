@@ -181,7 +181,21 @@ def finish(trades, docs, today):
     days = lambda t: (dt.date.fromisoformat(t['filed']) - dt.date.fromisoformat(t['traded'])).days
     members = [{'member': n, 'seat': s, 'party': line(g[0]).split('|')[10], 'buys': sum(t['kind'] == 'P' for t in g), 'sells': sum(t['kind'][0] == 'S' for t in g), 'tickers': len({t['ticker'] for t in g}), 'low_total': sum(t['low'] for t in g if t['kind'] == 'P'), 'median_delay_days': median(map(days, g)), 'late_share': round(sum(days(t) > 45 for t in g) / len(g), 3), 'last_filed': max(t['filed'] for t in g)} for (n, s), g in groups.items()]
     states = Counter(d[1] for d in docs.values())
-    save('congress-members.json', {'updated': today.isoformat(), 'names': sorted({t['name'] for t in stocks}), 'members': sorted(members, key=lambda m: -m['buys'] - m['sells']), 'reports': dict(states), 'source': 'Clerk of the U.S. House of Representatives'})
+    stocks_now = defaultdict(list)
+    for t in recent:
+        # Some members report years late. Those trades say nothing about today.
+        if t['class'] == 'ST' and days(t) <= 90:
+            stocks_now[t['ticker']].append(t)
+    top = []
+    for ticker, g in stocks_now.items():
+        buys, sells = [t for t in g if t['kind'] == 'P'], [t for t in g if t['kind'][0] == 'S']
+        who = lambda L: len({(t['last'], t['seat']) for t in L})
+        latest = {}
+        for t in sorted(buys + sells, key=lambda t: t['filed']):
+            latest[(t['name'], t['kind'][0])] = {'member': t['name'], 'party': line(t).split('|')[10], 'seat': t['seat'], 'type': 'purchase' if t['kind'] == 'P' else 'sale', 'low': t['low'], 'high': BANDS[t['low']], 'traded': t['traded'], 'filed': t['filed'], 'report': t['doc']}
+        top.append({'ticker': ticker, 'asset': re.sub(r'\s*\(.*$', '', g[0]['asset'])[:60], 'buyers': who(buys), 'sellers': who(sells), 'buy_low': sum(t['low'] for t in buys), 'sell_low': sum(t['low'] for t in sells), 'last_filed': max(t['filed'] for t in g), 'latest': sorted(latest.values(), key=lambda x: (x['type'] != 'purchase', -x['low']))[:8]})
+    top = sorted([t for t in top if t['buyers'] >= 2 or t['buy_low'] >= 100000], key=lambda t: (-t['buyers'], -t['buy_low']))[:60]
+    save('congress-members.json', {'updated': today.isoformat(), 'names': sorted({t['name'] for t in stocks}), 'members': sorted(members, key=lambda m: -m['buys'] - m['sells']), 'window_days': 60, 'most_bought': top, 'reports': dict(states), 'source': 'Clerk of the U.S. House of Representatives'})
     save('congress-docs.json', {'reader': READER, 'docs': docs})
     save('congress-all.json', trades)
     print('stock trades:', len(stocks), 'recent:', len(recent), 'members:', len(members), 'reports:', dict(states))

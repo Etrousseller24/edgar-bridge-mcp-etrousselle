@@ -209,7 +209,7 @@ test('get_congress_trades by ticker, by member and the latest', async () => {
   assert.deepEqual((await call('get_congress_trades', { member: 'lee' })).trades.map((t) => t.ticker).sort(), ['AAPL', 'AAPLX', 'MSFT']);
   assert.match((await call('get_congress_trades', { member: 'nobody' })).error, /No House member/);
   assert.deepEqual((await call('get_congress_trades', { limit: 2 })).trades.map((t) => t.ticker).sort(), ['AAPL', 'AAPLX']);
-  assert.equal((await call('get_congress_members', { limit: 1 })).members.length, 1);
+  assert.equal((await call('get_congress_summary', { limit: 1 })).members.length, 1);
 });
 test('market scan reads every Form 4 once, a few at a time, and finds the group', async () => {
   const worker = await plus.mf.getWorker();

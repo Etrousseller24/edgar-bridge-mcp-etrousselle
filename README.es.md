@@ -27,7 +27,7 @@ Es un servidor [MCP](https://modelcontextprotocol.io) pequeño y de solo lectura
 | `read_filing_excerpt` | El texto alrededor de esa frase, o el inicio del documento, listo para citar |
 | `get_short_interest` | Acciones vendidas en corto y días para cubrirlas, de FINRA, dos veces al mes |
 | `get_congress_trades` | Operaciones con acciones que reportan los miembros de la Cámara de Representantes de EE. UU., por ticker, por persona o las últimas |
-| `get_congress_members` | Quiénes operan más y con cuánto retraso lo reportan |
+| `get_congress_summary` | Las acciones que más congresistas compran, quiénes operan más y con cuánto retraso lo reportan |
 
 Todas solo leen. Ninguna puede cambiar nada.
 

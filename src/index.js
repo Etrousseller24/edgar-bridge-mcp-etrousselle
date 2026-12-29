@@ -379,9 +379,10 @@ async function getMarketInsiderBuys(cfg, { limit }) {
   return { window_days: WINDOW, ...d, note: 'Companies where several insiders bought their own stock within the window, or where the chief executive or financial officer bought at least $250,000. From every SEC Form 4, code P, which also covers private purchases. Trades under a plan, small monthly habits and 10% owners are left out. While forms_left is above zero, or from is recent, the picture is incomplete.' };
 }
 
-async function getCongressMembers(cfg, { limit }) {
-  const d = await daily(cfg, 'congress-members.json', 'json');
-  return { ...d, members: arr(d.members).slice(0, clamp(limit, 1, 200, 60)) };
+async function getCongressSummary(cfg, { limit }) {
+  const { names, ...d } = await daily(cfg, 'congress-members.json', 'json');
+  const n = clamp(limit, 1, 60, 30);
+  return { ...d, most_bought: arr(d.most_bought).slice(0, n), members: arr(d.members).slice(0, n), note: 'U.S. House only. Amounts are the minimum of each reported range. Members who trade the most often do so through a manager.' };
 }
 
 // ---------------------------------------------------------------- insider buying across the market
@@ -569,9 +570,9 @@ const TOOLS = [
   { name: 'get_congress_trades', title: 'Get House stock trades', run: getCongressTrades,
     description: 'Returns stock trades reported by members of the U.S. House, newest report first, by ticker, by member or the latest of all. Read once a day from official reports.',
     properties: { ticker: text('Optional stock ticker, for example NVDA'), member: text('Optional member name or last name'), days: int('How many days back by report date, 1 to 1095. Default 365 with a filter, 60 without'), limit: int('How many trades, 1 to 400. Default 100') } },
-  { name: 'get_congress_members', title: 'Get House members who trade', run: getCongressMembers,
-    description: 'Returns the House members with the most stock trades reported in the last year: purchases, sales, how late they report and share of late reports.',
-    properties: { limit: int('How many members, 1 to 200. Default 60') } },
+  { name: 'get_congress_summary', title: 'Get a summary of House trading', run: getCongressSummary,
+    description: 'Returns the stocks that the most U.S. House members bought in the last 60 days, and the members who trade the most, with purchases, sales and how late they report.',
+    properties: { limit: int('How many stocks and members, 1 to 60. Default 30') } },
   { name: 'get_short_interest', title: 'Get short interest', run: getShortInterest, required: ['ticker'],
     description: 'Returns how many shares of a US stock are sold short, with days to cover and the change from the previous report, for the latest eight reports. Official FINRA data, published twice a month.',
     properties: { ticker: text('Stock ticker, for example IONQ') } },

@@ -27,7 +27,7 @@ A small, read-only [MCP](https://modelcontextprotocol.io) server that runs free 
 | `read_filing_excerpt` | The text around that phrase, or the beginning of the document, ready to quote |
 | `get_short_interest` | Shares sold short and days to cover, from FINRA, twice a month |
 | `get_congress_trades` | Stock trades reported by members of the U.S. House, by ticker, by member or the latest |
-| `get_congress_members` | Which House members trade the most and how late they report |
+| `get_congress_summary` | The stocks most House members are buying, who trades the most and how late they report |
 
 All of them only read. None can change anything.
 
