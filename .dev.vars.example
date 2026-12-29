@@ -1,0 +1,4 @@
+# Your email. The SEC asks automated tools to say who they are. Only the SEC receives it.
+CONTACT_EMAIL=
+# Invent a private key: 16 to 80 letters, numbers, - or _. It becomes part of your address.
+ACCESS_KEY=

@@ -1,0 +1,54 @@
+{
+  "name": "edgar-bridge-mcp",
+  "version": "0.1.0",
+  "description": "Read-only MCP server for SEC EDGAR: reported figures, filings, insider trades and full-text search. Runs free on your own Cloudflare account.",
+  "type": "module",
+  "private": true,
+  "author": "E.Trousselle",
+  "license": "MIT",
+  "homepage": "https://github.com/Etrousseller24/edgar-bridge-mcp-etrousselle#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/Etrousseller24/edgar-bridge-mcp-etrousselle.git" },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "sec",
+    "edgar",
+    "xbrl",
+    "insider-trading",
+    "form-4",
+    "stocks",
+    "finance",
+    "cloudflare-workers",
+    "claude"
+  ],
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "miniflare": "^5.20261217.1",
+    "wrangler": "^4.177.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "CONTACT_EMAIL": {
+        "description": "Your email. The SEC asks automated tools to say who they are, and only the SEC receives it."
+      },
+      "ACCESS_KEY": {
+        "description": "Invent a private key of 16 to 80 letters, numbers, `-` or `_`. It becomes part of your address, so do not share it."
+      },
+      "PACE": {
+        "description": "Keeps requests under the SEC limit. Leave it as it is."
+      },
+      "PUBLIC_MODE": {
+        "description": "Leave `no` for a private bridge. `yes` opens it to everyone."
+      }
+    }
+  }
+}

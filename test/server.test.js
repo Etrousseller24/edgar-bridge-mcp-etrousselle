@@ -1,0 +1,151 @@
+// Runs the Worker in Cloudflare's own runtime against a fake SEC. Figures for IonQ are real rows copied from data.sec.gov.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { Miniflare, Response, convertV4MiniflareOptions } from 'miniflare';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+const KEY = 'test_key-1234567890';
+const script = fs.readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
+const ago = (n) => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+const row = (start, end, val, form, filed) => ({ ...(start ? { start } : {}), end, val, accn: 'x', form, filed });
+const equity = { units: { USD: [row('', '2017-12-31', 1, '10-K', '2018-02-01'), row('', '2020-12-31', 5000010, '10-K', '2021-03-25'), row('', '2020-12-31', 53703000, '10-Q', '2021-11-15'), row('', '2020-12-31', 53703000, '10-K', '2023-03-30'), row('', '2025-12-31', 3799517000, '10-K', '2026-02-25'), row('', '2026-09-30', 4990373000, '10-Q', '2026-11-05')] } };
+const capex = { units: { USD: [row('2025-01-01', '2025-09-30', 7628000, '10-Q', '2025-11-05'), row('2026-01-01', '2026-09-30', 34924000, '10-Q', '2026-11-05')] } };
+const found = { hits: { total: { value: 1 }, hits: [{ _id: '0001193125-26-449829:ionq-20260930.htm', _source: { ciks: ['0001824920'], period_ending: '2026-09-30', display_names: ['IonQ, Inc. (IONQ) (CIK 0001824920)'], file_date: '2026-11-05', form: '10-Q', file_type: '10-Q' } }] } };
+const company = { name: 'IonQ, Inc.', tickers: ['IONQ'], exchanges: ['NYSE'], sicDescription: 'Services', fiscalYearEnd: '1231', filings: { recent: {
+  form: ['4', '10-Q', '8-K', '4', '4/A', '10-K/A', '4'], filingDate: [ago(5), ago(54), ago(54), ago(60), ago(70), ago(200), ago(300)], reportDate: ['', '2026-09-30', '', '', '', '', ''], items: ['', '', '2.02,9.01', '', '', '', ''],
+  accessionNumber: ['0001-26-000001', '0001193125-26-449829', '0001-26-000003', '0001-26-000004', '0001-26-000005', '0001-26-000006', '0001-26-000007'], primaryDocument: ['xslF345X05/form4.xml', 'q.htm', 'a.htm', 'xslF345X05/f2.xml', 'xslF345X05/f3.xml', 'k.htm', 'xslF345X05/f4.xml'] } } };
+const form4 = (code, shares, price, plan) => `<?xml version="1.0"?><ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerName>Perez &amp; Ana</rptOwnerName></reportingOwnerId><reportingOwnerRelationship><isDirector>1</isDirector><officerTitle>${code === 'S' ? 'CFO' : ''}</officerTitle></reportingOwnerRelationship></reportingOwner><aff10b5One>${plan}</aff10b5One><nonDerivativeTable><nonDerivativeTransaction><transactionDate><value>2026-12-20</value></transactionDate><transactionCoding><transactionCode>${code}</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>${shares}</value></transactionShares><transactionPricePerShare><value>${price}</value><footnoteId id="F1"/></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>`;
+const tickers = JSON.stringify({ 0: { cik_str: 7, ticker: 'ZZ7', title: 'Odd "name" Inc' }, 1: { cik_str: 1824920, ticker: 'IONQ', title: 'IonQ, Inc.' }, 2: { cik_str: 1067983, ticker: 'BRK-B', title: 'BERKSHIRE' } });
+const filler = `<p style="x">${'Filler with figures 1,234. '.repeat(40)}</p>`;
+const report = `<html><body>${filler.repeat(2500)}<p>our <b>disclosure controls</b> and procedures were <span>not</span>&#160;effective as of September&nbsp;30, 2026 due to a material weakness.</p>${filler.repeat(900)}</body></html>`;
+
+let mode = '';
+let calls = [];
+const sec = async (request) => {
+  const u = new URL(request.url);
+  calls.push({ at: Date.now(), href: u.href, agent: request.headers.get('user-agent') });
+  if (mode === 'refuse') return new Response('no', { status: 403 });
+  if (mode === 'refuse once') { mode = ''; return new Response('no', { status: 403 }); }
+  if (mode === 'garbage') return new Response('<html>', { status: 200 });
+  const p = u.pathname;
+  if (p.endsWith('company_tickers.json')) return new Response(tickers);
+  if (p.endsWith('/StockholdersEquity.json')) return Response.json(equity);
+  if (p.includes('PaymentsToAcquire')) return Response.json(capex);
+  if (p.includes('companyconcept')) return new Response('', { status: 404 });
+  if (p.includes('/submissions/')) return Response.json(company);
+  if (u.hostname === 'efts.sec.gov') return Response.json(found);
+  if (p.endsWith('form4.xml')) return new Response(form4('S', 1000, 30.5, 1));
+  if (p.endsWith('f2.xml')) return new Response(form4('P', 10, 20, 0));
+  if (p.endsWith('f3.xml')) return new Response(form4('S', 5, 20, 0));
+  if (p.endsWith('.htm')) return new Response(report);
+  return new Response('?', { status: 500 });
+};
+const start = async (bindings) => { const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-06-01', bindings, durableObjects: { PACE: { className: 'Pace', useSQLite: true } }, outboundService: sec })); const base = await mf.ready; return { mf, at: (p) => new URL(p, base) }; };
+
+let priv; let open; let empty; let client;
+before(async () => {
+  [priv, open, empty] = await Promise.all([start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: KEY, PUBLIC_MODE: 'no' }), start({ CONTACT_EMAIL: 'me@example.com', ACCESS_KEY: '', PUBLIC_MODE: 'yes' }), start({ PUBLIC_MODE: 'no' })]);
+  client = new Client({ name: 'test', version: '1' });
+  await client.connect(new StreamableHTTPClientTransport(priv.at(`/${KEY}/mcp`)));
+});
+after(async () => { await client.close(); await Promise.all([priv, open, empty].map((s) => s.mf.dispose())); });
+const call = async (name, args) => { const r = await client.callTool({ name, arguments: args }); return r.isError ? { error: r.content[0].text } : JSON.parse(r.content[0].text); };
+const post = (server, path, body, headers = {}) => fetch(server.at(path), { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+
+test('lists six read-only tools with titles', async () => {
+  const { tools } = await client.listTools();
+  assert.equal(tools.length, 6);
+  for (const t of tools) { assert.ok(t.annotations.readOnlyHint && t.annotations.title && t.name.length <= 64 && t.description.length < 420, t.name); assert.ok(t.inputSchema.required.length); }
+});
+test('find_company', async () => {
+  assert.deepEqual(await call('find_company', { ticker: 'ionq' }), { cik: 1824920, ticker: 'IONQ', name: 'IonQ, Inc.' });
+  assert.equal((await call('find_company', { ticker: 'BRK.B' })).cik, 1067983);
+  assert.equal((await call('find_company', { ticker: 'ZZ7' })).name, 'Odd "name" Inc');
+  assert.match((await call('find_company', { ticker: 'NOPE' })).error, /no company/);
+  assert.match((await call('find_company', { ticker: '../x' })).error, /must look like/);
+});
+test('get_financial_facts keeps the last value and the first date', async () => {
+  const r = await call('get_financial_facts', { cik: 1824920, concepts: ['StockholdersEquity', 'us-gaap:PaymentsToAcquirePropertyPlantAndEquipment', 'Missing', '../../x'] });
+  assert.deepEqual(r.facts.StockholdersEquity.rows[0], [null, '2020-12-31', 53703000, '2021-03-25', '2023-03-30', '10-K']);
+  assert.equal(r.facts.StockholdersEquity.rows.length, 3);
+  assert.deepEqual(r.facts['us-gaap:PaymentsToAcquirePropertyPlantAndEquipment'].rows[1].slice(0, 3), ['2026-01-01', '2026-09-30', 34924000]);
+  assert.deepEqual(r.missing.sort(), ['../../x', 'Missing']);
+  assert.match((await call('get_financial_facts', { cik: 1, concepts: Array(9).fill(0).map((_, i) => `A${i}`) })).error, /1 to 8/);
+  assert.match((await call('get_financial_facts', { cik: 'abc', concepts: ['A'] })).error, /cik must be/);
+});
+test('list_filings filters forms and keeps amendments', async () => {
+  const r = await call('list_filings', { cik: '0001824920', forms: ['10-K', '8-k'] });
+  assert.deepEqual(r.filings.map((f) => f.form), ['8-K', '10-K/A']);
+  assert.equal(r.filings[0].url, 'https://www.sec.gov/Archives/edgar/data/1824920/000126000003/a.htm');
+});
+test('get_insider_trades separates purchases, sales and plans', async () => {
+  const r = await call('get_insider_trades', { cik: 1824920 });
+  assert.deepEqual([r.market_purchases_usd, r.market_sales_usd, r.planned_sales_usd, r.forms_read, r.forms_left], [200, 30500, 30500, 3, 0]);
+  assert.ok(r.trades.some((t) => t.name === 'Perez & Ana' && t.role === 'CFO') && r.trades.some((t) => t.role === 'Director'));
+});
+test('search_filing_text builds links and never asks for amendments only', async () => {
+  calls = [];
+  const r = await call('search_filing_text', { query: '"not effective"', cik: 1824920, forms: ['10-K', '10-K/A', '10-Q'] });
+  assert.equal(r.results[0].url, 'https://www.sec.gov/Archives/edgar/data/1824920/000119312526449829/ionq-20260930.htm');
+  assert.equal(new URL(calls.at(-1).href).searchParams.get('forms'), '10-K,10-Q');
+});
+test('read_filing_excerpt quotes a multi-megabyte report', async () => {
+  const url = 'https://www.sec.gov/Archives/edgar/data/1824920/1/q.htm';
+  const r = await call('read_filing_excerpt', { url, phrase: 'NOT effective', length: 800 });
+  assert.match(r.text, /disclosure controls and procedures were not effective as of September 30, 2026/);
+  assert.ok(r.text.length <= 805 && !/[<>]/.test(r.text));
+  assert.equal((await call('read_filing_excerpt', { url, phrase: 'going concern' })).found, false);
+});
+test('reads nothing outside SEC archives', async () => {
+  for (const url of ['https://evil.com/a', 'http://www.sec.gov/Archives/edgar/data/1/a', 'https://www.sec.gov/Archives/edgar/data/../../x', 'https://www.sec.gov@evil.com/Archives/edgar/data/1']) assert.match((await call('read_filing_excerpt', { url, phrase: 'a' })).error, /must be a document/);
+});
+test('explains failures and retries once', async () => {
+  const ask = () => call('get_financial_facts', { cik: 1824920, concepts: ['StockholdersEquity'] });
+  mode = 'refuse once'; assert.ok((await ask()).facts.StockholdersEquity);
+  mode = 'refuse'; assert.match((await ask()).error, /CONTACT_EMAIL/);
+  mode = 'garbage'; assert.match((await ask()).error, /could not read/);
+  mode = '';
+});
+test('stays under the SEC limit, also across parallel calls, and says who it is', async () => {
+  calls = [];
+  const names = (p) => Array.from({ length: 8 }, (_, i) => `${p}${i}`);
+  await Promise.all([call('get_financial_facts', { cik: 1, concepts: names('A') }), call('get_financial_facts', { cik: 1, concepts: names('B') })]);
+  const t = calls.map((c) => c.at);
+  assert.equal(calls.length, 16);
+  assert.ok(15 / ((t.at(-1) - t[0]) / 1000) < 9.5);
+  assert.ok(calls.every((c) => /^edgar-bridge-mcp\/[\d.]+ \(me@example\.com\)$/.test(c.agent)));
+});
+test('private mode hides everything without the key', async () => {
+  for (const p of ['/mcp', '/', '/wrong/mcp', '/.well-known/oauth-protected-resource']) assert.equal((await fetch(priv.at(p))).status, 404);
+  assert.equal((await post(priv, '/mcp', ping)).status, 404);
+  assert.ok(!(await (await fetch(priv.at('/'))).text()).includes(KEY));
+});
+test('public mode answers at /mcp and its page does not call the SEC', async () => {
+  assert.deepEqual(await (await post(open, '/mcp', ping)).json(), { jsonrpc: '2.0', id: 1, result: {} });
+  calls = [];
+  const page = await (await fetch(open.at('/'))).text();
+  assert.ok(page.includes('/mcp') && calls.length === 0);
+});
+test('unconfigured server explains what is missing', async () => {
+  const page = await (await fetch(empty.at('/'), { headers: { 'accept-language': 'es-MX' } })).text();
+  assert.ok(page.includes('Falta un detalle') && page.includes('CONTACT_EMAIL') && page.includes('ACCESS_KEY') && !page.includes('/mcp'));
+  assert.equal((await post(empty, '/mcp', ping)).status, 404);
+});
+test('setup page checks the SEC and gives the address', async () => {
+  const page = await (await fetch(priv.at(`/${KEY}`))).text();
+  assert.ok(page.includes('Your bridge works') && page.includes(`/${KEY}/mcp`) && page.includes('$4.99 billion'));
+});
+test('protocol edges', async () => {
+  const at = `/${KEY}/mcp`;
+  assert.equal((await fetch(priv.at(at))).status, 405);
+  assert.equal((await post(priv, at, '{x')).status, 400);
+  assert.equal((await post(priv, at, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
+  assert.equal((await post(priv, at, ping, { origin: 'https://evil.example' })).status, 403);
+  assert.equal((await post(priv, at, ping, { origin: 'https://claude.ai.evil.example' })).status, 403);
+  assert.equal((await post(priv, at, ping, { origin: 'https://claude.ai' })).status, 200);
+  assert.equal((await (await post(priv, at, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'constructor' } })).json()).error.code, -32602);
+  for (const [ask, get] of [['2025-06-18', '2025-06-18'], ['2099-01-01', '2025-11-25']]) assert.equal((await (await post(priv, at, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: ask } })).json()).result.protocolVersion, get);
+});

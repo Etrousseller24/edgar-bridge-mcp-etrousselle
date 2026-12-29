@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "edgar-bridge-mcp",
+  "main": "src/index.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  // "yes" opens the server to everyone at /mcp. Read "Running a public server" in the README first.
+  "vars": { "PUBLIC_MODE": "no" },
+  // One shared queue, so all copies of the Worker together respect the SEC limit.
+  "durable_objects": { "bindings": [{ "name": "PACE", "class_name": "Pace" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Pace"] }]
+}

@@ -1,0 +1,398 @@
+// EDGAR Bridge: a small, read-only MCP server for the public SEC EDGAR APIs.
+// Runs on Cloudflare Workers (free plan). No dependencies, no storage, no tracking.
+// Copyright (c) 2026 E.Trousselle. MIT License.
+// Independent project. Not affiliated with or endorsed by the U.S. SEC.
+
+const VERSION = '0.1.0';
+const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+
+// Settings come from the Worker's variables. Never write them in this file: the repository is public.
+//   CONTACT_EMAIL  required  The SEC asks automated tools to say who they are.
+//   ACCESS_KEY     private   16 to 80 letters, numbers, - or _. Your address becomes /<ACCESS_KEY>/mcp
+//   PUBLIC_MODE    optional  "yes" opens /mcp to everyone and ignores ACCESS_KEY.
+const settings = (env) => {
+  const email = str(env.CONTACT_EMAIL).trim();
+  const key = str(env.ACCESS_KEY).trim();
+  const open = /^(yes|true|1|si|sí)$/i.test(str(env.PUBLIC_MODE).trim());
+  return { email, key, open, emailOk: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), keyOk: /^[A-Za-z0-9_-]{16,80}$/.test(key), pace: env.PACE };
+};
+
+// ---------------------------------------------------------------- helpers
+const str = (x) => (x === null || x === undefined ? '' : String(x));
+const arr = (x) => (Array.isArray(x) ? x : []);
+const day = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (x, lo, hi, d) => Math.max(lo, Math.min(hi, Math.trunc(+x) || d));
+const isDate = (x) => /^\d{4}-\d\d-\d\d$/.test(str(x));
+
+/** An error whose message is safe and useful to show. */
+class UserError extends Error {}
+
+// ---------------------------------------------------------------- SEC client
+// The SEC allows 10 requests per second. This client stays at about 7.
+const SPACING_MS = 140;
+let nextSlot = 0;
+
+function localWait() {
+  const now = Date.now();
+  const wait = Math.max(0, nextSlot - now);
+  nextSlot = Math.max(now, nextSlot) + SPACING_MS;
+  return wait;
+}
+
+/** Optional Durable Object: one shared queue, so every copy of the Worker together respects the limit. */
+export class Pace {
+  constructor() { this.next = 0; }
+  fetch(request) {
+    const slots = Math.max(1, Math.min(10, +new URL(request.url).searchParams.get('slots') || 1));
+    const now = Date.now();
+    const wait = Math.max(0, this.next - now);
+    if (wait > 15000) return new Response('-1');
+    this.next = Math.max(now, this.next) + SPACING_MS * slots;
+    return new Response(String(wait));
+  }
+}
+
+// Slots are booked four at a time: asking the shared queue once per request would cost too much computing time.
+const BLOCK = 4;
+async function book(cfg) {
+  const r = await cfg.pace.get(cfg.pace.idFromName('sec')).fetch(`https://pace/?slots=${BLOCK}`);
+  const wait = +(await r.text());
+  if (wait < 0) throw new UserError('Too many people are using this server right now. Try again in a minute.');
+  return Date.now() + wait;
+}
+
+async function takeTurn(cfg) {
+  let wait;
+  if (cfg.pace) {
+    if (!cfg.block || cfg.block.used === BLOCK) cfg.block = { used: 0, start: book(cfg) };
+    const { block } = cfg;
+    const turn = block.used++;
+    try { wait = (await block.start) + turn * SPACING_MS - Date.now(); } catch (e) { if (e instanceof UserError) throw e; wait = localWait(); }
+  } else wait = localWait();
+  if (wait > 0) await sleep(wait);
+}
+
+async function sec(cfg, url, { ttl = 3600, as = 'json', optional = false } = {}) {
+  if (!cfg.emailOk) throw new UserError('This server is not ready: its owner still has to set CONTACT_EMAIL.');
+  for (let attempt = 0; ; attempt++) {
+    await takeTurn(cfg);
+    let r;
+    try {
+      r = await fetch(url, {
+        headers: { 'user-agent': `edgar-bridge-mcp/${VERSION} (${cfg.email})`, accept: as === 'json' ? 'application/json' : '*/*' },
+        cf: { cacheTtl: ttl, cacheEverything: true },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch {
+      if (attempt < 1) continue;
+      throw new UserError('The SEC did not answer in time. Try again.');
+    }
+    if (r.ok) return as === 'json' ? r.json() : r.text();
+    if (r.status === 404 && optional) return null;
+    if (r.status === 404) throw new UserError('The SEC has no data at that address. Check the CIK or the link.');
+    if (attempt < 1 && (r.status === 403 || r.status === 429 || r.status >= 500)) {
+      await r.body?.cancel();
+      await sleep(1300);
+      continue;
+    }
+    if (r.status === 429) throw new UserError('The SEC asked to slow down. Wait about 10 minutes.');
+    if (r.status === 403) throw new UserError('The SEC refused the request. The owner should check that CONTACT_EMAIL is a real address.');
+    throw new UserError(`The SEC answered with error ${r.status}. Try again later.`);
+  }
+}
+
+async function eachLimited(list, limit, work) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, async () => { while (i < list.length) await work(list[i++]); }));
+}
+
+const cik10 = (x) => {
+  const n = str(x).trim().replace(/^0+/, '');
+  if (!/^\d{1,10}$/.test(n)) throw new UserError('cik must be a number, for example 1824920. find_company returns it from a ticker.');
+  return n.padStart(10, '0');
+};
+const archive = (cik, accession, file) => `https://www.sec.gov/Archives/edgar/data/${+cik}/${accession.replace(/-/g, '')}/${file}`;
+
+// ---------------------------------------------------------------- tools
+let tickers = null;
+let tickersUntil = 0;
+
+async function findCompany(cfg, { ticker }) {
+  const t = str(ticker).trim().toUpperCase().replace('.', '-');
+  if (!/^[A-Z0-9-]{1,10}$/.test(t)) throw new UserError('ticker must look like IONQ or BRK-B.');
+  if (!tickers || Date.now() > tickersUntil) {
+    tickers = await sec(cfg, 'https://www.sec.gov/files/company_tickers.json', { ttl: 86400, as: 'text' });
+    tickersUntil = Date.now() + 864e5;
+  }
+  // A text search is about ten times cheaper than parsing the whole file.
+  const m = tickers.match(new RegExp(`"cik_str":\\s*(\\d+),\\s*"ticker":\\s*"${t}",\\s*"title":\\s*("(?:[^"\\\\]|\\\\.)*")`));
+  if (!m) throw new UserError(`The SEC lists no company with the ticker ${t}.`);
+  return { cik: +m[1], ticker: t, name: JSON.parse(m[2]) };
+}
+
+async function getFinancialFacts(cfg, { cik, concepts, since }) {
+  const id = cik10(cik);
+  const wanted = [...new Set(arr(concepts).map(str))];
+  const from = isDate(since) ? since : day(-2400);
+  if (!wanted.length || wanted.length > 8) throw new UserError('concepts must hold 1 to 8 names, for example ["Revenues", "NetIncomeLoss"].');
+  const facts = {};
+  const missing = [];
+  await eachLimited(wanted, 5, async (concept) => {
+    const [taxonomy, tag] = concept.includes(':') ? concept.split(':') : ['us-gaap', concept];
+    if (!/^[a-z0-9-]{2,20}$/.test(taxonomy) || !/^[A-Za-z0-9]{2,200}$/.test(tag)) { missing.push(concept); return; }
+    const data = await sec(cfg, `https://data.sec.gov/api/xbrl/companyconcept/CIK${id}/${taxonomy}/${tag}.json`, { optional: true });
+    const units = Object.entries(data?.units || {}).filter(([, rows]) => arr(rows).length);
+    if (!units.length) { missing.push(concept); return; }
+    // With several units, keep the one that has the most recent value.
+    const [unit, rows] = units.sort((a, b) => (a[1].at(-1).end < b[1].at(-1).end ? 1 : -1))[0];
+    // The same period appears in many filings. Keep the latest value and the first date it was public.
+    const periods = new Map();
+    for (const r of rows) {
+      if (r.end < from) continue;
+      const k = (r.start || '') + r.end;
+      const p = periods.get(k);
+      if (!p) { periods.set(k, [r.start || null, r.end, r.val, r.filed, r.filed, r.form]); continue; }
+      if (r.filed < p[3]) p[3] = r.filed;
+      if (r.filed >= p[4]) { p[2] = r.val; p[4] = r.filed; p[5] = r.form; }
+    }
+    if (periods.size) facts[concept] = { unit, rows: [...periods.values()] };
+    else missing.push(concept);
+  });
+  return { cik: +id, columns: ['start', 'end', 'value', 'first_filed', 'last_filed', 'form'], facts, missing };
+}
+
+async function submissions(cfg, id) {
+  const data = await sec(cfg, `https://data.sec.gov/submissions/CIK${id}.json`, { ttl: 600 });
+  const r = data.filings?.recent || {};
+  const filings = arr(r.form).map((form, i) => ({ form, filed: r.filingDate[i], period: r.reportDate[i] || null, items: r.items[i] || '', accession: r.accessionNumber[i], file: r.primaryDocument[i] || '' }));
+  return { data, filings };
+}
+
+async function listFilings(cfg, { cik, forms, limit, since }) {
+  const id = cik10(cik);
+  const { data, filings } = await submissions(cfg, id);
+  const want = arr(forms).map((f) => str(f).toUpperCase());
+  const match = filings.filter((f) => (!want.length || want.includes(f.form) || want.includes(f.form.replace(/\/A$/, ''))) && (!isDate(since) || f.filed >= since));
+  return {
+    cik: +id, name: data.name, tickers: data.tickers, exchanges: data.exchanges, industry: data.sicDescription, fiscal_year_end: data.fiscalYearEnd,
+    matching: match.length,
+    filings: match.slice(0, clamp(limit, 1, 60, 20)).map((f) => ({ form: f.form, filed: f.filed, period: f.period, items: f.items, url: f.file ? archive(id, f.accession, f.file) : null })),
+  };
+}
+
+const plain = (s) => str(s).replace(/<[^>]+>/g, ' ').replace(/&(?:nbsp|#160|#xa0);/gi, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&(?:quot|#34|#822[01]);/g, '"').replace(/&(?:apos|#39|#821[67]);/g, "'").replace(/&#(\d{1,6});/g, (_, n) => String.fromCodePoint(Math.min(+n, 0x10ffff))).replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+const field = (xml, tag) => { const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`)); return m ? plain(m[1]) : ''; };
+const number = (s) => { const x = s.replace(/[,$]/g, ''); return x === '' || !Number.isFinite(+x) ? null : +x; };
+const yes = (s) => s === '1' || s.toLowerCase() === 'true';
+
+async function getInsiderTrades(cfg, { cik, days, skip }) {
+  const id = cik10(cik);
+  const from = day(-clamp(days, 1, 730, 180));
+  const { filings } = await submissions(cfg, id);
+  const all = filings.filter((f) => /^4(\/A)?$/.test(f.form) && f.filed >= from && /\.xml$/i.test(f.file));
+  const start = Math.max(0, Math.trunc(+skip) || 0);
+  const batch = all.slice(start, start + 10);
+  const trades = [];
+  let unread = 0;
+  await eachLimited(batch, 5, async (f) => {
+    const url = archive(id, f.accession, f.file.split('/').pop());
+    let xml;
+    try { xml = await sec(cfg, url, { ttl: 2592000, as: 'text' }); } catch { unread++; return; }
+    const role = field(xml, 'officerTitle') || (yes(field(xml, 'isDirector')) ? 'Director' : yes(field(xml, 'isTenPercentOwner')) ? '10% owner' : '');
+    for (const m of xml.matchAll(/<nonDerivativeTransaction>([\s\S]*?)<\/nonDerivativeTransaction>/g)) {
+      trades.push({
+        date: field(m[1], 'transactionDate').slice(0, 10), filed: f.filed, name: field(xml, 'rptOwnerName'), role,
+        code: field(m[1], 'transactionCode'), shares: number(field(m[1], 'transactionShares')), price: number(field(m[1], 'transactionPricePerShare')),
+        shares_after: number(field(m[1], 'sharesOwnedFollowingTransaction')), planned_10b5_1: yes(field(xml, 'aff10b5One')), amendment: f.form !== '4', url,
+      });
+    }
+  });
+  const total = (test) => Math.round(trades.filter((t) => !t.amendment && test(t)).reduce((sum, t) => sum + (t.shares || 0) * (t.price || 0), 0));
+  return {
+    cik: +id, since: from,
+    market_purchases_usd: total((t) => t.code === 'P'), market_sales_usd: total((t) => t.code === 'S'), planned_sales_usd: total((t) => t.code === 'S' && t.planned_10b5_1),
+    forms_read: batch.length - unread, forms_unread: unread, forms_left: Math.max(0, all.length - start - batch.length),
+    note: 'Code P is a market purchase and S a market sale. Totals cover only the forms read in this call and leave amendments out.',
+    trades: trades.sort((a, b) => (a.date < b.date ? 1 : -1)),
+  };
+}
+
+async function searchFilingText(cfg, { query, cik, forms, since, until }) {
+  const q = str(query).trim();
+  if (q.length < 3 || q.length > 300) throw new UserError('query must have 3 to 300 characters, for example "\\"not effective\\"".');
+  const url = new URL('https://efts.sec.gov/LATEST/search-index');
+  const p = url.searchParams;
+  p.set('q', q);
+  if (str(cik)) p.set('ciks', cik10(cik));
+  // The index matches amendments through the base form. Asking for both 10-K and 10-K/A would return only amendments.
+  const f = [...new Set(arr(forms).map((x) => str(x).toUpperCase().replace(/\/A$/, '')).filter((x) => /^[A-Z0-9 -]{1,12}$/.test(x)))];
+  if (f.length) p.set('forms', f.join(','));
+  p.set('dateRange', 'custom');
+  p.set('startdt', isDate(since) ? since : day(-365));
+  p.set('enddt', isDate(until) ? until : day(0));
+  const data = await sec(cfg, url.toString(), { ttl: 900 });
+  if (!Array.isArray(data?.hits?.hits)) throw new UserError('SEC full-text search did not answer properly. Try again.');
+  return {
+    total: data.hits.total?.value ?? 0,
+    results: data.hits.hits.slice(0, 25).map((h) => {
+      const s = h._source || {};
+      const [accession, file] = str(h._id).split(':');
+      return { company: str(arr(s.display_names)[0]), form: s.form, filed: s.file_date, period: s.period_ending || null, document_type: s.file_type || null, url: accession && file ? archive(arr(s.ciks)[0], accession, file) : null };
+    }),
+  };
+}
+
+async function readFilingExcerpt(cfg, { url, phrase, length }) {
+  const u = str(url);
+  if (!/^https:\/\/www\.sec\.gov\/Archives\/edgar\/data\/[\w./-]+$/.test(u) || u.includes('..')) throw new UserError('url must be a document under https://www.sec.gov/Archives/edgar/data/.');
+  const words = str(phrase).trim().split(/\s+/).filter(Boolean);
+  if (!words.length || words.length > 15) throw new UserError('phrase must have 1 to 15 words.');
+  const size = clamp(length, 300, 4000, 1500);
+  // Filings split words with tags and hard spaces, so allow those between words.
+  const pattern = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(?:\\s|&nbsp;|&#160;|&#xa0;|<[^>]{0,400}>)+'), 'i');
+  const doc = await sec(cfg, u, { ttl: 2592000, as: 'text' });
+  // Annual reports weigh several megabytes. Find the longest word first, then compare the phrase only around it.
+  const w = [...words].sort((a, b) => b.length - a.length)[0];
+  let at = -1;
+  for (const form of new Set([w, w.toLowerCase(), w[0].toUpperCase() + w.slice(1).toLowerCase(), w.toUpperCase()])) {
+    for (let i = doc.indexOf(form), n = 0; i >= 0 && n < 3000; i = doc.indexOf(form, i + form.length), n++) {
+      const a = Math.max(0, i - 1200);
+      const m = doc.slice(a, i + 1200).search(pattern);
+      if (m >= 0) { at = a + m; break; }
+    }
+    if (at >= 0) break;
+  }
+  if (at < 0) return { found: false, url: u };
+  const before = plain(doc.slice(Math.max(0, at - 12000), at).replace(/^[^<]*>/, ''));
+  const after = plain(doc.slice(at, at + 24000).replace(/<[^>]*$/, ''));
+  return { found: true, url: u, text: `…${before.slice(-Math.round(size * 0.4))} ${after.slice(0, Math.round(size * 0.6))}…` };
+}
+
+// ---------------------------------------------------------------- tool list
+const text = (description) => ({ type: 'string', description });
+const int = (description) => ({ type: 'integer', description });
+const list = (description, extra) => ({ type: 'array', items: { type: 'string' }, description, ...extra });
+const CIK = { type: ['integer', 'string'], description: 'SEC company number (CIK), for example 1824920' };
+
+const TOOLS = [
+  { name: 'find_company', title: 'Find a company', run: findCompany, required: ['ticker'],
+    description: 'Looks up a U.S.-listed ticker in the SEC company list and returns the company name and its CIK, the number the other tools take.',
+    properties: { ticker: text('Stock ticker, for example IONQ') } },
+  { name: 'get_financial_facts', title: 'Get reported figures', run: getFinancialFacts, required: ['cik', 'concepts'],
+    description: 'Returns figures a company reported to the SEC (XBRL), by accounting concept. Each row has the period, the latest value, and the first and last date it was filed. Cash flow figures are usually year to date.',
+    properties: { cik: CIK, concepts: list('1 to 8 XBRL concept names, for example Revenues, NetIncomeLoss, StockholdersEquity or dei:EntityCommonStockSharesOutstanding', { minItems: 1, maxItems: 8 }), since: text('Earliest period end, YYYY-MM-DD. Default: about six and a half years ago') } },
+  { name: 'list_filings', title: 'List filings', run: listFilings, required: ['cik'],
+    description: 'Lists the documents a company filed with the SEC, newest first, with links, plus its exchange, industry and fiscal year end. For 8-K reports, items holds the event codes, such as 2.02 for results or 4.02 for figures that can no longer be relied on.',
+    properties: { cik: CIK, forms: list('Form types to keep, for example 10-K, 10-Q, 8-K. Amendments are included'), limit: int('How many to return, 1 to 60. Default 20'), since: text('Earliest filing date, YYYY-MM-DD') } },
+  { name: 'get_insider_trades', title: 'Get insider trades', run: getInsiderTrades, required: ['cik'],
+    description: 'Returns share purchases and sales reported by a company\'s officers, directors and large owners (Form 4), with market totals and whether each sale followed a pre-arranged 10b5-1 plan. Reads 10 forms per call.',
+    properties: { cik: CIK, days: int('How many days back, 1 to 730. Default 180'), skip: int('Forms already read, to continue where a previous call ended') } },
+  { name: 'search_filing_text', title: 'Search inside filings', run: searchFilingText, required: ['query'],
+    description: 'Finds SEC filings that contain exact phrases, through EDGAR full-text search (https://efts.sec.gov/LATEST/search-index). Returns up to 25 documents with links. Covers the last year unless dates are given.',
+    properties: { query: text('Words or quoted phrases in English, for example "disclosure controls" "not effective"'), cik: { ...CIK, description: 'Optional: search only this company' }, forms: list('Optional form types, for example 10-K, 10-Q'), since: text('Earliest filing date, YYYY-MM-DD'), until: text('Latest filing date, YYYY-MM-DD') } },
+  { name: 'read_filing_excerpt', title: 'Read an excerpt', run: readFilingExcerpt, required: ['url', 'phrase'],
+    description: 'Returns the text around a phrase in one SEC filing, so it can be quoted from the source document.',
+    properties: { url: text('Document link under https://www.sec.gov/Archives/edgar/data/'), phrase: text('1 to 15 words that appear in the document'), length: int('Characters to return, 300 to 4000. Default 1500') } },
+];
+const LISTED = TOOLS.map(({ name, title, description, properties, required }) => ({
+  name, title, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  annotations: { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+}));
+
+// ---------------------------------------------------------------- MCP over Streamable HTTP (stateless)
+async function answer(cfg, m) {
+  const ok = (result) => ({ jsonrpc: '2.0', id: m.id, result });
+  const fail = (code, message) => ({ jsonrpc: '2.0', id: m?.id ?? null, error: { code, message } });
+  if (!m || typeof m !== 'object' || m.jsonrpc !== '2.0') return fail(-32600, 'Invalid JSON-RPC message');
+  if (typeof m.method !== 'string') return 'result' in m || 'error' in m ? null : fail(-32600, 'Invalid JSON-RPC message');
+  if (m.id === undefined) return null; // notification
+  const p = m.params || {};
+  switch (m.method) {
+    case 'initialize':
+      return ok({
+        protocolVersion: PROTOCOLS.includes(p.protocolVersion) ? p.protocolVersion : PROTOCOLS[0], capabilities: { tools: {} },
+        serverInfo: { name: 'edgar-bridge-mcp', title: 'EDGAR Bridge', version: VERSION },
+        instructions: 'Read-only access to public SEC EDGAR data. Most tools take a CIK, which find_company returns from a ticker.',
+      });
+    case 'ping': return ok({});
+    case 'tools/list': return ok({ tools: LISTED });
+    case 'tools/call': {
+      const tool = TOOLS.find((t) => t.name === p.name);
+      if (!tool) return fail(-32602, `Unknown tool: ${str(p.name).slice(0, 60)}`);
+      try {
+        return ok({ content: [{ type: 'text', text: JSON.stringify(await tool.run(cfg, p.arguments || {})) }] });
+      } catch (e) {
+        if (!(e instanceof UserError)) console.error(tool.name, e?.message);
+        return ok({ isError: true, content: [{ type: 'text', text: e instanceof UserError ? e.message : 'The SEC sent an answer this server could not read. Try again, or try another company.' }] });
+      }
+    }
+    default: return fail(-32601, 'Method not found');
+  }
+}
+
+const json = (body, status = 200, headers = {}) => new Response(body === null ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers } });
+
+/** Browsers send Origin. Accept known clients and this same host; anything else could be a page acting without the user knowing. */
+function originOk(request, url) {
+  const origin = request.headers.get('origin');
+  if (!origin) return true;
+  try {
+    const { hostname, host } = new URL(origin);
+    return host === url.host || ['localhost', '127.0.0.1'].includes(hostname) || /(^|\.)(claude\.ai|claude\.com|anthropic\.com|chatgpt\.com|openai\.com)$/.test(hostname);
+  } catch { return false; }
+}
+
+async function mcp(request, url, cfg) {
+  if (!originOk(request, url)) return json({ error: 'Origin not allowed' }, 403);
+  if (request.method !== 'POST') return json({ error: 'Send MCP messages with POST' }, 405, { allow: 'POST' });
+  let body;
+  try { body = JSON.parse(await request.text()); } catch { return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } }, 400); }
+  if (Array.isArray(body)) {
+    const out = (await Promise.all(body.slice(0, 10).map((m) => answer(cfg, m)))).filter(Boolean);
+    return out.length ? json(out) : json(null, 202);
+  }
+  const out = await answer(cfg, body);
+  return out ? json(out) : json(null, 202);
+}
+
+// ---------------------------------------------------------------- setup page
+const WORDS = {
+  en: { good: 'Your bridge works', bad: 'Almost there', companies: 'Company list', figures: 'Reported figures', search: 'Search inside filings', equity: (d, v) => `IonQ's equity on ${d}: $${v} billion`, found: (n) => `${n} IonQ report${n === 1 ? '' : 's'} mention controls "not effective" in the last year`, number: (n) => `IonQ is number ${n}`, email: ['CONTACT_EMAIL', 'Add your email as a variable. The SEC asks who is making requests.'], key: ['ACCESS_KEY', 'Add a key of 16 to 80 letters, numbers, - or _. Or set PUBLIC_MODE to yes to open it to everyone.'], where: 'Variables are in your Worker, under Settings → Variables and Secrets. Deploy again after changing them.', paste: 'Paste this address in Claude, or in any MCP client, when you add the connector:', copy: 'Copy', copied: 'Copied', secret: 'Keep it private: anyone who has it can use your bridge.', open: 'This server is open to everyone.', down: 'No answer' },
+  es: { good: 'Tu puente funciona', bad: 'Falta un detalle', companies: 'Lista de empresas', figures: 'Cifras reportadas', search: 'Búsqueda en documentos', equity: (d, v) => `Capital de IonQ al ${d}: $${v} mil millones`, found: (n) => `${n} ${n === 1 ? 'reporte' : 'reportes'} de IonQ ${n === 1 ? 'menciona' : 'mencionan'} controles "no efectivos" en el último año`, number: (n) => `IonQ es la número ${n}`, email: ['CONTACT_EMAIL', 'Agrega tu correo como variable. La SEC pide saber quién consulta.'], key: ['ACCESS_KEY', 'Agrega una clave de 16 a 80 letras, números, - o _. O pon PUBLIC_MODE en yes para abrirlo a todos.'], where: 'Las variables están en tu Worker, en Settings → Variables and Secrets. Vuelve a desplegar después de cambiarlas.', paste: 'Pega esta dirección en Claude, o en otro cliente MCP, al agregar el conector:', copy: 'Copiar', copied: 'Copiada', secret: 'No la compartas: quien la tenga puede usar tu puente.', open: 'Este servidor está abierto a todos.', down: 'Sin respuesta' },
+};
+
+async function setupPage(request, url, cfg, path) {
+  const lang = /^es\b/i.test(str(request.headers.get('accept-language'))) ? 'es' : 'en';
+  const w = WORDS[lang];
+  const esc = (x) => str(x).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const rows = [];
+  const missing = !cfg.emailOk || (!cfg.open && !cfg.keyOk);
+  if (!cfg.emailOk) rows.push([w.email[0], false, w.email[1]]);
+  if (!cfg.open && !cfg.keyOk) rows.push([w.key[0], false, w.key[1]]);
+  // On a public server the checks run only on request, so opening the page costs the SEC nothing.
+  if (!missing && (!cfg.open || url.searchParams.has('check'))) {
+    const test = async (name, run) => { try { rows.push([name, true, await run()]); } catch (e) { rows.push([name, false, e instanceof UserError ? e.message : w.down]); } };
+    await test(w.companies, async () => w.number((await findCompany(cfg, { ticker: 'IONQ' })).cik));
+    await test(w.figures, async () => { const r = (await getFinancialFacts(cfg, { cik: 1824920, concepts: ['StockholdersEquity'] })).facts.StockholdersEquity.rows.at(-1); return w.equity(r[1], (r[2] / 1e9).toFixed(2)); });
+    await test(w.search, async () => w.found((await searchFilingText(cfg, { query: '"disclosure controls" "not effective"', cik: 1824920, forms: ['10-K', '10-Q'] })).total));
+  }
+  const good = !missing && rows.every((r) => r[1]);
+  const page = `<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>EDGAR Bridge</title><style>:root{color-scheme:light dark}body{font:17px/1.5 system-ui,sans-serif;max-width:640px;margin:8vh auto;padding:0 20px}h1{font-size:30px;line-height:1.15}li{margin:10px 0}code{display:block;overflow-wrap:anywhere;padding:14px;border:1px solid;border-radius:10px;font-size:15px;margin:10px 0}button{font:inherit;min-height:44px;padding:6px 18px;border-radius:99px;border:2px solid;background:none;color:inherit;cursor:pointer}</style><h1>${good ? w.good : w.bad}</h1><ul>${rows.map(([n, ok, d]) => `<li>${ok ? '✅' : '❌'} <b>${esc(n)}:</b> ${esc(d)}</li>`).join('')}</ul>${missing ? `<p>${w.where}</p>` : `<p>${w.paste}</p><code id="a">${esc(`${url.origin}${path}/mcp`)}</code><button onclick="navigator.clipboard.writeText(document.getElementById('a').textContent).then(()=>this.textContent='${w.copied}')">${w.copy}</button><p>${cfg.open ? w.open : w.secret}</p>`}</html>`;
+  return new Response(page, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' } });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const cfg = settings(env || {});
+    const path = url.pathname.replace(/\/+$/, '');
+    const home = cfg.open ? '' : `/${cfg.key}`;
+    const ready = cfg.open || cfg.keyOk;
+    if (ready && path === `${home}/mcp`) return mcp(request, url, cfg);
+    if (request.method === 'GET' && ready && path === home) return setupPage(request, url, cfg, home);
+    // Before it is configured, the root explains what is missing. After that, it says nothing.
+    if (request.method === 'GET' && path === '' && !ready) return setupPage(request, url, cfg, '');
+    return new Response('Nothing here.', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  },
+};

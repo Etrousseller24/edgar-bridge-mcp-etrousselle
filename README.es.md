@@ -1,0 +1,57 @@
+# EDGAR Bridge
+
+**Pregúntale a Claude por cualquier empresa que reporta a la SEC de Estados Unidos, con respuestas de los documentos originales.**
+
+Es un servidor [MCP](https://modelcontextprotocol.io) pequeño y de solo lectura que corre gratis en tu propia cuenta de Cloudflare. No hay que mantener un servidor, comprar claves ni instalar dependencias.
+
+[English](README.md) · [Privacidad](PRIVACY.md#privacidad) · [Licencia MIT](LICENSE)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Etrousseller24/edgar-bridge-mcp-etrousselle)
+
+## Qué puedes preguntar
+
+- "¿IonQ dijo que sus controles no eran efectivos? Cita el párrafo."
+- "¿Cómo ha cambiado el flujo de efectivo de Visa desde 2020?"
+- "¿Los directivos de Nvidia vendieron acciones este trimestre? ¿Eran ventas programadas?"
+- "¿Qué reportes 8-K presentó Boeing este año y de qué trataban?"
+
+## Herramientas
+
+| Herramienta | Qué devuelve |
+|---|---|
+| `find_company` | Nombre y número de la SEC (CIK) a partir del ticker |
+| `get_financial_facts` | Cifras reportadas (XBRL), con la fecha en que cada una se hizo pública |
+| `list_filings` | 10-K, 10-Q, 8-K y otros reportes, con enlaces y tipo de evento |
+| `get_insider_trades` | Compras y ventas de directivos (Forma 4), y si siguieron un plan 10b5-1 |
+| `search_filing_text` | Reportes que contienen una frase exacta |
+| `read_filing_excerpt` | El texto alrededor de esa frase, listo para citar |
+
+Las seis solo leen. Ninguna puede cambiar nada.
+
+## Instalación
+
+Necesitas una cuenta gratuita de [Cloudflare](https://dash.cloudflare.com/sign-up) y una de GitHub.
+
+1. Presiona **Deploy to Cloudflare** arriba.
+2. Llena dos datos:
+   - `CONTACT_EMAIL`: tu correo. La SEC [pide que las herramientas automáticas se identifiquen](https://www.sec.gov/os/accessing-edgar-data).
+   - `ACCESS_KEY`: una clave privada que inventas, de 16 a 80 letras, números, `-` o `_`.
+3. Al terminar, abre `https://<tu-worker>.workers.dev/<ACCESS_KEY>`. La página prueba la conexión con la SEC y te da la dirección para copiar.
+4. En Claude, entra a **Customize → Connectors → Add custom connector** y pega esa dirección.
+
+**Sin GitHub:** crea un Worker en el panel de Cloudflare, elige **Edit code**, pega [`src/index.js`](src/index.js), despliega y agrega los dos datos en **Settings → Variables and Secrets**.
+
+## Conviene saber
+
+- **Cabe en el plan gratis.** Cada consulta está hecha para no pasar de los 10 ms de cálculo de Cloudflare. Por eso admite hasta 8 conceptos o 10 formas de directivos a la vez.
+- **Respeta a la SEC.** Hace unas 7 consultas por segundo como máximo; la SEC permite 10.
+- **Las cifras de flujo son acumuladas en el año.** Para un trimestre, resta el periodo anterior.
+- **Lo que EDGAR no tiene:** precios de acciones, estimados de analistas y transcripciones de llamadas.
+- **Las empresas extranjeras** suelen reportar con `ifrs-full` en vez de `us-gaap`. Usa `ifrs-full:Revenue`.
+- Es información, no asesoría de inversión.
+
+## Aviso
+
+Proyecto independiente, sin relación con la SEC ni respaldo de ella. EDGAR y SEC son marcas de la U.S. Securities and Exchange Commission. Verifica siempre las cifras importantes en el reporte original.
+
+Creado por **E.Trousselle**.
